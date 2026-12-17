@@ -139,6 +139,7 @@ fun GeoLabApp() {
 
     val styleJson = remember { readAsset(context, "demo_style.json") }
     val mapRef = remember { mutableStateOf<MapLibreMap?>(null) }
+    val scope = rememberCoroutineScope()
 
     var status by remember { mutableStateOf("Drag to pan the world · tap the map for coordinates") }
     var openedFile by remember { mutableStateOf<String?>(null) }
@@ -253,7 +254,6 @@ fun GeoLabApp() {
         }
     }
 
-    val scope = rememberCoroutineScope()
     var activeRasterPath by remember { mutableStateOf<String?>(null) }
     var activeRasterName by remember { mutableStateOf("") }
     var activeRasterLayerId by remember { mutableStateOf<String?>(null) }
