@@ -77,6 +77,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import org.maplibre.android.style.layers.PropertyFactory.visibility
 import org.maplibre.android.style.sources.GeoJsonSource
+import com.oshen.geolab.agent.GeoAgent
 import com.oshen.geolab.export.DxfExporter
 import com.oshen.geolab.nativebridge.GdalBridge
 import com.oshen.geolab.spectral.SensorPreset
@@ -319,6 +320,7 @@ fun GeoLabApp() {
     var activeRasterLayerId by remember { mutableStateOf<String?>(null) }
     var lastFormula by remember { mutableStateOf("B1") }
     var lastTitle by remember { mutableStateOf("Band 1") }
+    val aiLog = remember { mutableStateListOf<String>() }
 
     val analyze: (String, String) -> Unit = { formula, title ->
         val src = activeRasterPath
@@ -472,6 +474,89 @@ fun GeoLabApp() {
         }
     }
 
+    val runAgent: (String) -> Unit = { raw ->
+        val plan = GeoAgent.plan(raw, activeRasterPath != null)
+        aiLog.add("You: ${raw.trim()}")
+        aiLog.add("Agent: ${plan.explanation}")
+        when (plan.tool) {
+            "analyze" -> {
+                val f = plan.argument ?: ""
+                val title = when (f) {
+                    "(B4-B3)/(B4+B3)" -> "NDVI (B4-B3)/(B4+B3)"
+                    "(B3-B5)/(B3+B5)" -> "NDWI (B3-B5)/(B3+B5)"
+                    "B5/B6" -> "Ratio B5/B6"
+                    "B7/B6" -> "Ratio B7/B6"
+                    "B5/B4" -> "Ratio B5/B4"
+                    "B2/B1" -> "Ratio B2/B1"
+                    "hillshade" -> "Hillshade (315°, 45°)"
+                    "slope" -> "Slope (degrees)"
+                    else -> "Custom: ${f.take(24)}"
+                }
+                analyze(f, title)
+            }
+            "pca" -> runPca()
+            "export" -> exportTif()
+            "waypoint" -> captureWaypoint()
+            "track" -> toggleTrack()
+            "measure" -> {
+                measuring = !measuring
+                if (!measuring) syncField()
+                openedFile = if (measuring) "Measure mode ON — tap the map to add points" else "Measure mode OFF"
+            }
+            "report" -> makeReport()
+            "dxf" -> exportDxf()
+            "export_waypoints" -> exportWaypoints()
+            "export_track" -> exportTrack()
+            "open" -> openLauncher.launch(arrayOf("*/*"))
+            "sam" -> {
+                val path = activeRasterPath
+                if (path != null) {
+                    val sensor = when (plan.argument) {
+                        "landsat" -> SensorPreset.LANDSAT89
+                        "sentinel" -> SensorPreset.SENTINEL2
+                        else -> SensorPreset.ASTER
+                    }
+                    scope.launch {
+                        val text = withContext(Dispatchers.IO) {
+                            try {
+                                formatHits(sensor, matchSceneSpectrum(context, path, sensor))
+                            } catch (t: Throwable) {
+                                "SAM failed: ${t.message ?: t.javaClass.simpleName}"
+                            }
+                        }
+                        aiLog.add("Agent · SAM (${sensor.label}):\n$text")
+                    }
+                }
+            }
+            "continuum" -> {
+                val path = activeRasterPath
+                if (path != null) {
+                    val sensor = when (plan.argument) {
+                        "landsat" -> SensorPreset.LANDSAT89
+                        "sentinel" -> SensorPreset.SENTINEL2
+                        else -> SensorPreset.ASTER
+                    }
+                    scope.launch {
+                        val text = withContext(Dispatchers.IO) {
+                            try {
+                                val arr = continuumRemovedMean(context, path, sensor)
+                                if (arr == null) "Continuum removal needs a raster with >= 3 bands."
+                                else "Continuum-removed mean (${sensor.label}): " +
+                                    arr.joinToString(" ") { String.format(Locale.US, "%.3f", it) } +
+                                    "  (1 = continuum, <1 = absorption dip; bands " +
+                                    sensor.wavelengths.take(arr.size).joinToString(", ") { String.format(Locale.US, "%.2f", it) } + " µm)"
+                            } catch (t: Throwable) {
+                                "Continuum removal failed: ${t.message ?: t.javaClass.simpleName}"
+                            }
+                        }
+                        aiLog.add("Agent · continuum: $text")
+                    }
+                }
+            }
+            else -> { /* help / unknown / need_raster: explanation already logged */ }
+        }
+    }
+
     Scaffold(
         containerColor = Ink,
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
@@ -564,7 +649,7 @@ fun GeoLabApp() {
                     onExportDxf = exportDxf,
                     onReport = makeReport
                 )
-                Tab.AI -> AiSheet()
+                Tab.AI -> AiSheet(aiLog = aiLog, onAsk = runAgent)
             }
         }
     }
@@ -1592,15 +1677,18 @@ private fun ToolGroup(group: String, tools: List<ToolItem>, onAnalyze: (String, 
 }
 
 @Composable
-private fun AiSheet() {
+private fun AiSheet(aiLog: List<String>, onAsk: (String) -> Unit) {
     var question by remember { mutableStateOf("") }
-    SheetScaffold(title = "AI assistant", subtitle = "Offline agent arrives in M5 · it drives the same tools you tap") {
+    SheetScaffold(
+        title = "AI assistant",
+        subtitle = "Offline tool agent (no network, no model download) · understands requests and runs the tools"
+    ) {
         OutlinedTextField(
             value = question,
             onValueChange = { question = it },
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(14.dp),
-            placeholder = { Text("Ask GeoLab… e.g. compute NDVI on the open raster", color = SandDim, fontSize = 13.sp) },
+            placeholder = { Text("Ask GeoLab… e.g. compute NDVI · hillshade · SAM match with Landsat · measure", color = SandDim, fontSize = 12.sp) },
             colors = OutlinedTextFieldDefaults.colors(
                 focusedBorderColor = Amber,
                 unfocusedBorderColor = Line,
@@ -1610,181 +1698,66 @@ private fun AiSheet() {
             )
         )
         Spacer(Modifier.height(10.dp))
-        Button(
-            onClick = { },
-            shape = RoundedCornerShape(14.dp),
-            colors = ButtonDefaults.buttonColors(containerColor = Amber, contentColor = Ink)
-        ) {
-            Text("Ask", fontWeight = FontWeight.SemiBold)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(
+                onClick = {
+                    val q = question.trim()
+                    if (q.isNotEmpty()) {
+                        onAsk(q)
+                        question = ""
+                    }
+                },
+                shape = RoundedCornerShape(14.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = Amber, contentColor = Ink)
+            ) {
+                Text("Ask", fontWeight = FontWeight.SemiBold)
+            }
+            Surface(
+                onClick = { onAsk("help") },
+                color = Ink3,
+                shape = RoundedCornerShape(14.dp)
+            ) {
+                Text(
+                    "Help",
+                    color = Sand,
+                    fontSize = 13.sp,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                )
+            }
         }
-        Spacer(Modifier.height(12.dp))
+        if (aiLog.isNotEmpty()) {
+            Spacer(Modifier.height(12.dp))
+            aiLog.takeLast(14).forEach { entry ->
+                val isUser = entry.startsWith("You:")
+                Surface(
+                    color = if (isUser) Ink3 else Ink,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp)
+                ) {
+                    Text(
+                        entry,
+                        color = if (isUser) SandDim else Sand,
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)
+                    )
+                }
+            }
+        } else {
+            Spacer(Modifier.height(12.dp))
+            Text(
+                "Try: \"compute NDVI\", \"Al-OH ratio\", \"(B8-B4)/(B8+B4)\", \"hillshade\", \"slope\", \"SAM match with Sentinel-2\", \"PCA\", \"continuum removal\", \"capture waypoint\", \"record track\", \"measure\", \"export GeoTIFF\", \"map report\", \"export DXF\", or \"help\".",
+                color = SandDim,
+                fontSize = 12.sp,
+                lineHeight = 17.sp
+            )
+        }
+        Spacer(Modifier.height(8.dp))
         Text(
-            "Planned: local LLM via LiteRT-LM, optional cloud key. It will understand the request, call the tools, and show every step on the map.",
+            "This deterministic on-device agent needs no download and no internet. A local LLM (LiteRT-LM/Gemma) can be added on top later as an optional planner for the same tool registry.",
             color = SandDim,
-            fontSize = 12.sp,
-            lineHeight = 17.sp
+            fontSize = 11.sp,
+            lineHeight = 16.sp
         )
-    }
-}
-
-
-@Composable
-private fun FieldButton(title: String, sub: String, accent: Color, onClick: () -> Unit, modifier: Modifier = Modifier) {
-    Surface(onClick = onClick, color = Ink3, shape = RoundedCornerShape(12.dp), modifier = modifier) {
-        Column(Modifier.padding(horizontal = 10.dp, vertical = 9.dp)) {
-            Text(title, color = accent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-            Text(sub, color = SandDim, fontSize = 10.sp)
-        }
-    }
-}
-
-private fun lastKnownLocation(lm: LocationManager): Pair<Double, Double>? {
-    for (provider in listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)) {
-        try {
-            val l = lm.getLastKnownLocation(provider)
-            if (l != null) return l.latitude to l.longitude
-        } catch (_: SecurityException) {
-        } catch (_: Exception) {
-        }
-    }
-    return null
-}
-
-private fun haversineMeters(a: Pair<Double, Double>, b: Pair<Double, Double>): Double {
-    val r = 6371008.8
-    val lat1 = Math.toRadians(a.first)
-    val lat2 = Math.toRadians(b.first)
-    val dLat = lat2 - lat1
-    val dLon = Math.toRadians(b.second - a.second)
-    val h = kotlin.math.sin(dLat / 2) * kotlin.math.sin(dLat / 2) +
-        kotlin.math.cos(lat1) * kotlin.math.cos(lat2) * kotlin.math.sin(dLon / 2) * kotlin.math.sin(dLon / 2)
-    return 2 * r * kotlin.math.asin(kotlin.math.sqrt(h.coerceIn(0.0, 1.0)))
-}
-
-private fun measureDistance(pts: List<Pair<Double, Double>>): Double {
-    var d = 0.0
-    for (i in 1 until pts.size) d += haversineMeters(pts[i - 1], pts[i])
-    return d
-}
-
-private fun measureArea(pts: List<Pair<Double, Double>>): Double {
-    if (pts.size < 3) return 0.0
-    val lat0 = Math.toRadians(pts.map { it.first }.average())
-    val mPerDegLat = 111132.92
-    val mPerDegLon = 111412.84 * kotlin.math.cos(lat0)
-    var sum = 0.0
-    for (i in pts.indices) {
-        val a = pts[i]
-        val b = pts[(i + 1) % pts.size]
-        val ax = a.second * mPerDegLon
-        val ay = a.first * mPerDegLat
-        val bx = b.second * mPerDegLon
-        val by = b.first * mPerDegLat
-        sum += ax * by - bx * ay
-    }
-    return kotlin.math.abs(sum) / 2.0
-}
-
-private fun writeCsvToDownloads(context: Context, fileName: String, content: String): String {
-    return try {
-        val dir = File(context.cacheDir, "exports").apply { mkdirs() }
-        val f = File(dir, fileName)
-        f.writeText(content)
-        publishToDownloads(context, f, fileName, "text/csv")
-        "Saved CSV → $fileName (${content.lines().size - 1} rows) in Download/OsHeN-GeoLab"
-    } catch (t: Throwable) {
-        "CSV export failed: ${t.message ?: t.javaClass.simpleName}"
-    }
-}
-
-@Suppress("DEPRECATION")
-private fun ensureFieldLayers(map: MapLibreMap) {
-    val style = map.style ?: return
-    try {
-        if (style.getSource("field_wp") == null) {
-            style.addSource(GeoJsonSource("field_wp", "{\"type\":\"FeatureCollection\",\"features\":[]}"))
-            style.addLayer(
-                CircleLayer("field_wp_layer", "field_wp").withProperties(
-                    circleRadius(6f),
-                    circleColor("#F2E9DA"),
-                    circleStrokeColor("#E8A33D"),
-                    circleStrokeWidth(2f)
-                )
-            )
-        }
-        if (style.getSource("field_track") == null) {
-            style.addSource(GeoJsonSource("field_track", "{\"type\":\"FeatureCollection\",\"features\":[]}"))
-            style.addLayer(
-                LineLayer("field_track_layer", "field_track").withProperties(
-                    lineColor("#3FB8AF"),
-                    lineWidth(3f)
-                )
-            )
-        }
-        if (style.getSource("field_measure") == null) {
-            style.addSource(GeoJsonSource("field_measure", "{\"type\":\"FeatureCollection\",\"features\":[]}"))
-            style.addLayer(
-                LineLayer("field_measure_layer", "field_measure").withProperties(
-                    lineColor("#E8A33D"),
-                    lineWidth(2.5f)
-                )
-            )
-            style.addSource(GeoJsonSource("field_measure_pts", "{\"type\":\"FeatureCollection\",\"features\":[]}"))
-            style.addLayer(
-                CircleLayer("field_measure_pts_layer", "field_measure_pts").withProperties(
-                    circleRadius(4.5f),
-                    circleColor("#E8A33D"),
-                    circleStrokeColor("#12171D"),
-                    circleStrokeWidth(1.5f)
-                )
-            )
-        }
-    } catch (_: Exception) {
-    }
-}
-
-private fun pushFieldOverlays(
-    map: MapLibreMap,
-    waypoints: List<Waypoint>,
-    track: List<Pair<Double, Double>>,
-    measurePts: List<Pair<Double, Double>>
-) {
-    val style = map.style ?: return
-    try {
-        val wpFeatures = org.json.JSONArray()
-        waypoints.forEach { w ->
-            val f = JSONObject()
-            f.put("type", "Feature")
-            f.put("properties", JSONObject().put("name", w.name))
-            f.put("geometry", JSONObject().put("type", "Point").put("coordinates", org.json.JSONArray().put(w.lon).put(w.lat)))
-            wpFeatures.put(f)
-        }
-        style.getSourceAs<GeoJsonSource>("field_wp")?.setGeoJson(JSONObject().put("type", "FeatureCollection").put("features", wpFeatures).toString())
-
-        val trackFeatures = org.json.JSONArray()
-        if (track.size >= 2) {
-            val coords = org.json.JSONArray()
-            track.forEach { coords.put(org.json.JSONArray().put(it.second).put(it.first)) }
-            val f = JSONObject().put("type", "Feature").put("properties", JSONObject())
-                .put("geometry", JSONObject().put("type", "LineString").put("coordinates", coords))
-            trackFeatures.put(f)
-        }
-        style.getSourceAs<GeoJsonSource>("field_track")?.setGeoJson(JSONObject().put("type", "FeatureCollection").put("features", trackFeatures).toString())
-
-        val mFeatures = org.json.JSONArray()
-        val mPts = org.json.JSONArray()
-        if (measurePts.size >= 2) {
-            val coords = org.json.JSONArray()
-            measurePts.forEach { coords.put(org.json.JSONArray().put(it.second).put(it.first)) }
-            mFeatures.put(JSONObject().put("type", "Feature").put("properties", JSONObject())
-                .put("geometry", JSONObject().put("type", "LineString").put("coordinates", coords)))
-        }
-        measurePts.forEach { p ->
-            mPts.put(JSONObject().put("type", "Feature").put("properties", JSONObject())
-                .put("geometry", JSONObject().put("type", "Point").put("coordinates", org.json.JSONArray().put(p.second).put(p.first))))
-        }
-        style.getSourceAs<GeoJsonSource>("field_measure")?.setGeoJson(JSONObject().put("type", "FeatureCollection").put("features", mFeatures).toString())
-        style.getSourceAs<GeoJsonSource>("field_measure_pts")?.setGeoJson(JSONObject().put("type", "FeatureCollection").put("features", mPts).toString())
-    } catch (_: Exception) {
     }
 }
