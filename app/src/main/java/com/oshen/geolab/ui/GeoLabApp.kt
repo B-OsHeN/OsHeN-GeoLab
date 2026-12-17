@@ -2,6 +2,7 @@ package com.oshen.geolab.ui
 
 import android.content.Context
 import android.content.Intent
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -70,7 +71,24 @@ import com.oshen.geolab.ui.theme.Line
 import com.oshen.geolab.ui.theme.Moss
 import com.oshen.geolab.ui.theme.Sand
 import com.oshen.geolab.ui.theme.SandDim
+import org.json.JSONObject
+import org.maplibre.android.camera.CameraUpdateFactory
+import org.maplibre.android.geometry.LatLng
+import org.maplibre.android.geometry.LatLngBounds
+import org.maplibre.android.geometry.LatLngQuad
 import org.maplibre.android.maps.MapLibreMap
+import org.maplibre.android.style.layers.CircleLayer
+import org.maplibre.android.style.layers.LineLayer
+import org.maplibre.android.style.layers.PropertyFactory.circleColor
+import org.maplibre.android.style.layers.PropertyFactory.circleRadius
+import org.maplibre.android.style.layers.PropertyFactory.circleStrokeColor
+import org.maplibre.android.style.layers.PropertyFactory.circleStrokeWidth
+import org.maplibre.android.style.layers.PropertyFactory.lineColor
+import org.maplibre.android.style.layers.PropertyFactory.lineWidth
+import org.maplibre.android.style.layers.PropertyFactory.rasterOpacity
+import org.maplibre.android.style.layers.RasterLayer
+import org.maplibre.android.style.sources.GeoJsonSource
+import org.maplibre.android.style.sources.ImageSource
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -109,7 +127,13 @@ fun GeoLabApp() {
             }
             openedFile = "Reading…"
             scope.launch {
-                openedFile = withContext(Dispatchers.IO) { inspectFile(context, uri) }
+                val result = withContext(Dispatchers.IO) { inspectFile(context, uri) }
+                openedFile = result.label
+                val map = mapRef.value
+                if (map != null) {
+                    result.vectorJson?.let { addVectorOverlay(map, it) }
+                    result.raster?.let { addRasterOverlay(map, it) }
+                }
             }
         }
     }
@@ -194,19 +218,139 @@ private fun displayName(context: Context, uri: Uri): String {
     return name
 }
 
-private fun inspectFile(context: Context, uri: Uri): String {
+private data class RasterPreview(
+    val pngPath: String,
+    val corners: List<Pair<Double, Double>>,
+    val bounds: List<Double>
+)
+
+private data class InspectResult(
+    val label: String,
+    val vectorJson: String? = null,
+    val raster: RasterPreview? = null
+)
+
+private fun inspectFile(context: Context, uri: Uri): InspectResult {
     return try {
         val name = displayName(context, uri)
         val safe = name.replace(Regex("[^A-Za-z0-9._-]"), "_")
         val tmp = File(context.cacheDir, "picked_$safe")
         context.contentResolver.openInputStream(uri)?.use { input ->
             tmp.outputStream().use { out -> input.copyTo(out) }
-        } ?: return "$name · cannot read"
+        } ?: return InspectResult("$name · cannot read")
         val version = GdalBridge.gdalVersion()
-        val info = GdalBridge.fileInfo(tmp.absolutePath)
-        "$name · GDAL $version · $info"
+        val path = tmp.absolutePath
+        val info = GdalBridge.fileInfo(path)
+        val base = "$name · GDAL $version · $info"
+
+        // 1) Vector?
+        val vjson = try { GdalBridge.vectorGeoJson(path, 20000) } catch (_: Throwable) { "" }
+        if (vjson.isNotEmpty()) {
+            val v = JSONObject(vjson)
+            if (v.optBoolean("ok")) {
+                val layer = v.optString("layer")
+                val count = v.optInt("count")
+                val geojson = v.optJSONObject("geojson")?.toString()
+                val bbox = v.optJSONArray("bbox")
+                if (geojson != null && bbox != null && bbox.length() == 4) {
+                    val padJson = JSONObject()
+                    padJson.put("geojson", geojson)
+                    padJson.put("bbox", bbox)
+                    return InspectResult("$name · $layer · $count feature${if (count == 1) "" else "s"} · GDAL $version", vectorJson = padJson.toString())
+                }
+            }
+        }
+
+        // 2) Raster?
+        val png = File(context.cacheDir, "preview_$safe.png")
+        val rjson = try { GdalBridge.rasterPng(path, png.absolutePath) } catch (_: Throwable) { "" }
+        if (rjson.isNotEmpty()) {
+            val r = JSONObject(rjson)
+            if (r.optBoolean("ok")) {
+                val c = r.optJSONArray("corners")
+                val b = r.optJSONArray("bounds")
+                if (c != null && c.length() == 4 && b != null && b.length() == 4 && png.exists()) {
+                    val corners = (0 until 4).map { i ->
+                        val pair = c.getJSONArray(i)
+                        pair.getDouble(0) to pair.getDouble(1)
+                    }
+                    val bounds = (0 until 4).map { i -> b.getDouble(i) }
+                    val w = r.optInt("width")
+                    val h = r.optInt("height")
+                    val bands = r.optInt("bands")
+                    return InspectResult(
+                        "$name · ${w} x ${h} px · $bands band${if (bands == 1) "" else "s"} · preview on map",
+                        raster = RasterPreview(png.absolutePath, corners, bounds)
+                    )
+                }
+            } else {
+                return InspectResult("$base · preview: ${r.optString("error", "failed")}")
+            }
+        }
+
+        InspectResult(base)
     } catch (t: Throwable) {
-        "Error: ${t.message ?: t.javaClass.simpleName}"
+        InspectResult("Error: ${t.message ?: t.javaClass.simpleName}")
+    }
+}
+
+private fun addVectorOverlay(map: MapLibreMap, geojson: String) {
+    val style = map.style ?: return
+    try {
+        val env = JSONObject(geojson)
+        val fc = env.getString("geojson")
+        val bbox = env.getJSONArray("bbox")
+        listOf("user_vec_line", "user_vec_pt").forEach { id ->
+            style.getLayer(id)?.let { style.removeLayer(it) }
+        }
+        style.getSource("user_vec")?.let { style.removeSource(it) }
+        style.addSource(GeoJsonSource("user_vec", fc))
+        style.addLayer(
+            LineLayer("user_vec_line", "user_vec").withProperties(
+                lineColor("#E8A33D"),
+                lineWidth(2f)
+            )
+        )
+        style.addLayer(
+            CircleLayer("user_vec_pt", "user_vec").withProperties(
+                circleRadius(5f),
+                circleColor("#F2E9DA"),
+                circleStrokeColor("#E8A33D"),
+                circleStrokeWidth(1.5f)
+            )
+        )
+        val bounds = LatLngBounds.Builder()
+            .include(LatLng(bbox.getDouble(1), bbox.getDouble(0)))
+            .include(LatLng(bbox.getDouble(3), bbox.getDouble(2)))
+            .build()
+        map.animateCamera(CameraUpdateFactory.newLatLngBounds(bounds, 120))
+    } catch (_: Exception) {
+    }
+}
+
+private fun addRasterOverlay(map: MapLibreMap, r: RasterPreview) {
+    val style = map.style ?: return
+    try {
+        listOf("user_raster_layer").forEach { id ->
+            style.getLayer(id)?.let { style.removeLayer(it) }
+        }
+        style.getSource("user_raster")?.let { style.removeSource(it) }
+        val bmp = BitmapFactory.decodeFile(r.pngPath) ?: return
+        val quad = LatLngQuad(
+            LatLng(r.corners[0].first, r.corners[0].second),
+            LatLng(r.corners[1].first, r.corners[1].second),
+            LatLng(r.corners[2].first, r.corners[2].second),
+            LatLng(r.corners[3].first, r.corners[3].second)
+        )
+        style.addSource(ImageSource("user_raster", quad, bmp))
+        val layer = RasterLayer("user_raster_layer", "user_raster").withProperties(rasterOpacity(0.82f))
+        style.addLayerBelow(layer, "permit_fill")
+        val bounds = LatLngBounds.Builder()
+            .include(LatLng(r.bounds[3], r.bounds[0]))
+            .include(LatLng(r.bounds[1], r.bounds[2]))
+            .build()
+        map.animateCamera(CameraUpdateFactory.newLatLngBounds(bounds, 80))
+    } catch (_: Exception) {
     }
 }
 
@@ -253,7 +397,7 @@ private fun TopBar(onOpen: () -> Unit) {
             Spacer(Modifier.width(8.dp))
             Surface(color = Ink3, shape = RoundedCornerShape(50)) {
                 Text(
-                    "M1b",
+                    "M1c",
                     color = SandDim,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -384,7 +528,7 @@ private fun LayersSheet(
     openedFile: String?,
     onOpen: () -> Unit
 ) {
-    SheetScaffold(title = "Layers", subtitle = "MapLibre map · offline demo data · GDAL 3.12 native reader") {
+    SheetScaffold(title = "Layers", subtitle = "MapLibre map · GDAL 3.12 native · open GeoTIFF / GeoPackage / KML / GeoJSON") {
         Surface(
             onClick = onOpen,
             color = Ink3,
@@ -394,7 +538,7 @@ private fun LayersSheet(
             Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
                 Text("Open file…", color = Amber, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                 Text(
-                    openedFile ?: "GeoTIFF, COG, GeoPackage, KML, GeoJSON · GDAL reads and reports",
+                    openedFile ?: "GeoTIFF, COG, GeoPackage, KML, GeoJSON · draws on the map",
                     color = SandDim,
                     fontSize = 12.sp
                 )

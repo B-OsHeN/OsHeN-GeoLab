@@ -4,7 +4,7 @@ Native Android GIS + remote-sensing app: QGIS-class viewer and raster analysis,
 ENVI-style spectral tools, field/work tools and an on-device AI agent.
 Own branding, English UI, fully offline.
 
-**Status:** M1 — MapLibre map, offline demo style, identify, SAF file picker, layers panel.
+**Status:** M1c — MapLibre map, offline demo style, GDAL 3.12 native bridge (open GeoTIFF/COG/GeoPackage/KML/GeoJSON, vector drawn as GeoJSON layer, raster preview as image overlay), identify, layers panel.
 
 ## Stack
 - Kotlin + Jetpack Compose + Material 3 (dark obsidian/amber theme)
