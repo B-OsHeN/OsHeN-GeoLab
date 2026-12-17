@@ -1,115 +1,12 @@
 {
   "version": 8,
   "name": "GeoLab Obsidian",
-  "sources": {
-    "permit": {
-      "type": "geojson",
-      "data": {
-        "type": "FeatureCollection",
-        "features": [
-          {
-            "type": "Feature",
-            "properties": { "name": "Permit 52.8 km2" },
-            "geometry": {
-              "type": "Polygon",
-              "coordinates": [[
-                [-5.235, 30.692],
-                [-5.185, 30.730],
-                [-5.150, 30.705],
-                [-5.175, 30.672],
-                [-5.225, 30.668],
-                [-5.235, 30.692]
-              ]]
-            }
-          }
-        ]
-      }
-    },
-    "veins": {
-      "type": "geojson",
-      "data": {
-        "type": "FeatureCollection",
-        "features": [
-          {
-            "type": "Feature",
-            "properties": { "name": "K2 vein", "kind": "sulfide" },
-            "geometry": { "type": "LineString", "coordinates": [[-5.207, 30.698], [-5.197, 30.712]] }
-          },
-          {
-            "type": "Feature",
-            "properties": { "name": "Oxide vein", "kind": "oxide" },
-            "geometry": { "type": "LineString", "coordinates": [[-5.178, 30.690], [-5.166, 30.708]] }
-          },
-          {
-            "type": "Feature",
-            "properties": { "name": "SE extension", "kind": "extension" },
-            "geometry": { "type": "LineString", "coordinates": [[-5.163, 30.686], [-5.156, 30.698]] }
-          }
-        ]
-      }
-    },
-    "clusters": {
-      "type": "geojson",
-      "data": {
-        "type": "FeatureCollection",
-        "features": [
-          {
-            "type": "Feature",
-            "properties": { "name": "K2 cluster" },
-            "geometry": { "type": "Point", "coordinates": [-5.197, 30.712] }
-          },
-          {
-            "type": "Feature",
-            "properties": { "name": "K3 cluster" },
-            "geometry": { "type": "Point", "coordinates": [-5.213, 30.697] }
-          },
-          {
-            "type": "Feature",
-            "properties": { "name": "Target T04" },
-            "geometry": { "type": "Point", "coordinates": [-5.180, 30.685] }
-          }
-        ]
-      }
-    }
-  },
+  "sources": {},
   "layers": [
     {
       "id": "bg",
       "type": "background",
       "paint": { "background-color": "#12171D" }
-    },
-    {
-      "id": "permit_fill",
-      "type": "fill",
-      "source": "permit",
-      "paint": { "fill-color": "#E8A33D", "fill-opacity": 0.08 }
-    },
-    {
-      "id": "permit_line",
-      "type": "line",
-      "source": "permit",
-      "paint": { "line-color": "#E8A33D", "line-width": 1.6, "line-dasharray": [3, 2] }
-    },
-    {
-      "id": "veins_line",
-      "type": "line",
-      "source": "veins",
-      "layout": { "line-cap": "round" },
-      "paint": {
-        "line-width": 3,
-        "line-color": ["match", ["get", "kind"], "oxide", "#B5643C", "sulfide", "#4E7A5A", "#E8A33D"]
-      }
-    },
-    {
-      "id": "clusters_circle",
-      "type": "circle",
-      "source": "clusters",
-      "paint": {
-        "circle-radius": 6,
-        "circle-color": "#F2E9DA",
-        "circle-stroke-color": "#E8A33D",
-        "circle-stroke-width": 2.5
-      }
     }
   ]
 }

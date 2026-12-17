@@ -2,14 +2,14 @@
 
 Native Android GIS + remote-sensing app: QGIS-class viewer and raster analysis,
 ENVI-style spectral tools, field/work tools and an on-device AI agent.
-Own branding, English UI, fully offline.
+Own branding, English UI, fully offline. Global: works with any location, projection or sensor — not tied to any study area.
 
-**Status:** M3 — MapLibre offline map, GDAL 3.12 native, raster analysis (ASTER indices, custom band math, hillshade/slope) with preview overlay and full-resolution GeoTIFF export (Float32, LZW, same CRS/georeference) saved to Download/OsHeN-GeoLab.
+**Status:** M3 — offline global map (any place on Earth, empty start — no demo data), GDAL 3.12 native vector/raster loading from any CRS, band-ratio presets + custom band math for any sensor, hillshade/slope, preview overlay, full-resolution GeoTIFF export (Float32, LZW, same CRS/georeference) saved to Download/OsHeN-GeoLab.
 
 ## Stack
 - Kotlin + Jetpack Compose + Material 3 (dark obsidian/amber theme)
 - MapLibre Native Android 11.11.0 (offline style JSON, AndroidView)
-- GDAL 3.13 + PROJ + GEOS + SpatiaLite (M1)
+- GDAL 3.12 + PROJ + GEOS + SQLite (static, arm64-android)
 - Rust core via cargo-ndk + UniFFI (M3)
 - USGS Spectral Library v7 + ECOSTRESS (M3)
 

@@ -42,8 +42,8 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -71,6 +71,9 @@ import com.oshen.geolab.ui.theme.Line
 import com.oshen.geolab.ui.theme.Moss
 import com.oshen.geolab.ui.theme.Sand
 import com.oshen.geolab.ui.theme.SandDim
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import org.maplibre.android.camera.CameraUpdateFactory
 import org.maplibre.android.geometry.LatLng
@@ -86,21 +89,31 @@ import org.maplibre.android.style.layers.PropertyFactory.circleStrokeWidth
 import org.maplibre.android.style.layers.PropertyFactory.lineColor
 import org.maplibre.android.style.layers.PropertyFactory.lineWidth
 import org.maplibre.android.style.layers.PropertyFactory.rasterOpacity
+import org.maplibre.android.style.layers.PropertyFactory.visibility
 import org.maplibre.android.style.layers.RasterLayer
 import org.maplibre.android.style.sources.GeoJsonSource
 import org.maplibre.android.style.sources.ImageSource
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import org.maplibre.android.style.layers.PropertyFactory.visibility
 import java.io.File
 import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.pow
 
 enum class Tab(val label: String) {
     Layers("Layers"),
     Tools("Tools"),
     AI("AI")
 }
+
+private data class LayerEntry(
+    val id: String,
+    val name: String,
+    val kind: String,
+    val sub: String,
+    val color: Color,
+    val layerIds: List<String>,
+    val visible: Boolean = true
+)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -112,21 +125,25 @@ fun GeoLabApp() {
     val styleJson = remember { readAsset(context, "demo_style.json") }
     val mapRef = remember { mutableStateOf<MapLibreMap?>(null) }
 
-    var showPermit by remember { mutableStateOf(true) }
-    var showVeins by remember { mutableStateOf(true) }
-    var showClusters by remember { mutableStateOf(true) }
-    var status by remember { mutableStateOf("30.7030° N · 5.1930° W · zoom 11.5") }
+    var status by remember { mutableStateOf("Drag to pan the world · tap the map for coordinates") }
     var openedFile by remember { mutableStateOf<String?>(null) }
+    var camLat by remember { mutableStateOf(20.0) }
+    var camZoom by remember { mutableStateOf(1.4) }
+
+    val layers = remember { mutableStateListOf<LayerEntry>() }
+    var nextLayerId by remember { mutableStateOf(1) }
 
     val scope = rememberCoroutineScope()
     var activeRasterPath by remember { mutableStateOf<String?>(null) }
     var activeRasterName by remember { mutableStateOf("") }
+    var activeRasterLayerId by remember { mutableStateOf<String?>(null) }
     var lastFormula by remember { mutableStateOf("B1") }
     var lastTitle by remember { mutableStateOf("Band 1") }
 
     val analyze: (String, String) -> Unit = { formula, title ->
         val src = activeRasterPath
-        if (src == null) {
+        val targetId = activeRasterLayerId
+        if (src == null || targetId == null) {
             openedFile = "Open a raster first (Open) — analysis needs a raster layer"
         } else {
             lastFormula = formula
@@ -135,7 +152,15 @@ fun GeoLabApp() {
             scope.launch {
                 val res = withContext(Dispatchers.IO) { analyzeRaster(src, activeRasterName, title, formula) }
                 openedFile = res.label
-                mapRef.value?.let { map -> res.raster?.let { addRasterOverlay(map, it) } }
+                mapRef.value?.let { map ->
+                    res.raster?.let { r ->
+                        replaceRasterOverlay(map, targetId, r)
+                        val i = layers.indexOfFirst { it.id == targetId }
+                        if (i >= 0) {
+                            layers[i] = layers[i].copy(sub = "GeoTIFF · preview: $title · ${r.width} × ${r.height} px")
+                        }
+                    }
+                }
             }
         }
     }
@@ -165,28 +190,67 @@ fun GeoLabApp() {
             scope.launch {
                 val result = withContext(Dispatchers.IO) { inspectFile(context, uri) }
                 openedFile = result.label
+                val map = mapRef.value
+                val id = "lyr_${nextLayerId++}"
                 if (result.raster != null) {
                     activeRasterPath = result.raster.sourcePath
                     activeRasterName = result.raster.name
+                    activeRasterLayerId = id
+                    layers.add(
+                        0,
+                        LayerEntry(
+                            id = id,
+                            name = result.raster.name,
+                            kind = "Raster",
+                            sub = "GDAL · ${result.raster.width} × ${result.raster.height} px · ${result.raster.bands} band${if (result.raster.bands == 1) "" else "s"}",
+                            color = Moss,
+                            layerIds = listOf("${id}_layer")
+                        )
+                    )
+                    if (map != null) addRasterOverlay(map, id, result.raster)
                 } else if (result.vectorJson != null) {
-                    activeRasterPath = null
-                    activeRasterName = ""
-                }
-                val map = mapRef.value
-                if (map != null) {
-                    result.vectorJson?.let { addVectorOverlay(map, it) }
-                    result.raster?.let { addRasterOverlay(map, it) }
+                    layers.add(
+                        0,
+                        LayerEntry(
+                            id = id,
+                            name = result.vectorName.ifEmpty { "Vector layer" },
+                            kind = "Vector",
+                            sub = "GDAL · ${result.vectorSub}",
+                            color = Amber,
+                            layerIds = listOf("${id}_line", "${id}_pt")
+                        )
+                    )
+                    if (map != null) addVectorOverlay(map, id, result.vectorJson)
+                } else if (map != null) {
+                    result.raster?.let { addRasterOverlay(map, id, it) }
                 }
             }
         }
     }
 
-    LaunchedEffect(showPermit, showVeins, showClusters, mapRef.value) {
-        val style = mapRef.value?.style ?: return@LaunchedEffect
-        style.getLayer("permit_fill")?.setProperties(visibility(if (showPermit) "visible" else "none"))
-        style.getLayer("permit_line")?.setProperties(visibility(if (showPermit) "visible" else "none"))
-        style.getLayer("veins_line")?.setProperties(visibility(if (showVeins) "visible" else "none"))
-        style.getLayer("clusters_circle")?.setProperties(visibility(if (showClusters) "visible" else "none"))
+    val toggleLayer: (LayerEntry, Boolean) -> Unit = { entry, on ->
+        val i = layers.indexOfFirst { it.id == entry.id }
+        if (i >= 0) layers[i] = layers[i].copy(visible = on)
+        val style = mapRef.value?.style
+        if (style != null) {
+            entry.layerIds.forEach { lid ->
+                style.getLayer(lid)?.setProperties(visibility(if (on) "visible" else "none"))
+            }
+        }
+    }
+
+    val removeLayer: (LayerEntry) -> Unit = { entry ->
+        val style = mapRef.value?.style
+        if (style != null) {
+            entry.layerIds.forEach { lid -> style.getLayer(lid)?.let { style.removeLayer(it) } }
+            style.getSource(entry.id)?.let { style.removeSource(it) }
+        }
+        layers.remove(entry)
+        if (activeRasterLayerId == entry.id) {
+            activeRasterLayerId = null
+            activeRasterPath = null
+            activeRasterName = ""
+        }
     }
 
     Scaffold(
@@ -207,15 +271,21 @@ fun GeoLabApp() {
                 styleJson = styleJson,
                 modifier = Modifier.fillMaxSize(),
                 onReady = { map -> mapRef.value = map },
-                onTap = { lat, lon, feature ->
+                onCamera = { lat, _, zoom ->
+                    camLat = lat
+                    camZoom = zoom
+                },
+                onTap = { lat, lon ->
                     val ns = if (lat >= 0) "N" else "S"
                     val ew = if (lon >= 0) "E" else "W"
-                    val base = String.format(Locale.US, "%.4f° %s · %.4f° %s", kotlin.math.abs(lat), ns, kotlin.math.abs(lon), ew)
-                    status = if (feature != null) "$base · $feature" else base
+                    status = String.format(
+                        Locale.US, "%.4f° %s · %.4f° %s · zoom %.1f",
+                        abs(lat), ns, abs(lon), ew, camZoom
+                    )
                 }
             )
             StatusChip(status, Modifier.align(Alignment.TopStart).padding(12.dp))
-            ScaleBar(Modifier.align(Alignment.BottomStart).padding(16.dp))
+            ScaleBar(camLat, camZoom, Modifier.align(Alignment.BottomStart).padding(16.dp))
         }
     }
 
@@ -228,14 +298,11 @@ fun GeoLabApp() {
         ) {
             when (tab) {
                 Tab.Layers -> LayersSheet(
-                    showPermit = showPermit,
-                    showVeins = showVeins,
-                    showClusters = showClusters,
-                    onPermit = { showPermit = it },
-                    onVeins = { showVeins = it },
-                    onClusters = { showClusters = it },
+                    layers = layers,
                     openedFile = openedFile,
-                    onOpen = { openLauncher.launch(arrayOf("*/*")) }
+                    onOpen = { openLauncher.launch(arrayOf("*/*")) },
+                    onToggle = toggleLayer,
+                    onRemove = removeLayer
                 )
                 Tab.Tools -> ToolsSheet(rasterLoaded = activeRasterPath != null, onAnalyze = analyze, exportTitle = lastTitle, onExport = exportTif)
                 Tab.AI -> AiSheet()
@@ -266,12 +333,17 @@ private data class RasterPreview(
     val corners: List<Pair<Double, Double>>,
     val bounds: List<Double>,
     val sourcePath: String = "",
-    val name: String = ""
+    val name: String = "",
+    val width: Int = 0,
+    val height: Int = 0,
+    val bands: Int = 1
 )
 
 private data class InspectResult(
     val label: String,
     val vectorJson: String? = null,
+    val vectorName: String = "",
+    val vectorSub: String = "",
     val raster: RasterPreview? = null
 )
 
@@ -301,13 +373,18 @@ private fun inspectFile(context: Context, uri: Uri): InspectResult {
                     val padJson = JSONObject()
                     padJson.put("geojson", geojson)
                     padJson.put("bbox", bbox)
-                    return InspectResult("$name · $layer · $count feature${if (count == 1) "" else "s"} · GDAL $version", vectorJson = padJson.toString())
+                    return InspectResult(
+                        "$name · $layer · $count feature${if (count == 1) "" else "s"} · GDAL $version",
+                        vectorJson = padJson.toString(),
+                        vectorName = name,
+                        vectorSub = "$layer · $count feature${if (count == 1) "" else "s"}"
+                    )
                 }
             }
         }
 
         // 2) Raster?
-        val png = File(context.cacheDir, "preview_$safe.png")
+        val png = File(context.cacheDir, "preview_${safe}_${System.nanoTime()}.png")
         val rjson = try { GdalBridge.rasterPng(path, png.absolutePath) } catch (_: Throwable) { "" }
         if (rjson.isNotEmpty()) {
             val r = JSONObject(rjson)
@@ -322,10 +399,10 @@ private fun inspectFile(context: Context, uri: Uri): InspectResult {
                     val bounds = (0 until 4).map { i -> b.getDouble(i) }
                     val w = r.optInt("width")
                     val h = r.optInt("height")
-                    val bands = r.optInt("bands")
+                    val bands = r.optInt("bands", 1)
                     return InspectResult(
                         "$name · ${w} x ${h} px · $bands band${if (bands == 1) "" else "s"} · preview on map",
-                        raster = RasterPreview(png.absolutePath, corners, bounds, sourcePath = path, name = name)
+                        raster = RasterPreview(png.absolutePath, corners, bounds, sourcePath = path, name = name, width = w, height = h, bands = bands)
                     )
                 }
             } else {
@@ -341,7 +418,7 @@ private fun inspectFile(context: Context, uri: Uri): InspectResult {
 
 private fun analyzeRaster(path: String, name: String, title: String, formula: String): InspectResult {
     return try {
-        val out = File(File(path).parentFile ?: File("/"), "analysis_preview.png")
+        val out = File(File(path).parentFile ?: File("/"), "analysis_preview_${System.nanoTime()}.png")
         val rjson = GdalBridge.analyzeRaster(path, formula, out.absolutePath)
         val r = JSONObject(rjson)
         if (!r.optBoolean("ok")) {
@@ -361,8 +438,10 @@ private fun analyzeRaster(path: String, name: String, title: String, formula: St
         val min = st?.optDouble("min") ?: 0.0
         val max = st?.optDouble("max") ?: 0.0
         val mean = st?.optDouble("mean") ?: 0.0
+        val w = r.optInt("width")
+        val h = r.optInt("height")
         val label = "$name · $title · min ${fmt(min)}  max ${fmt(max)}  mean ${fmt(mean)}"
-        InspectResult(label, raster = RasterPreview(out.absolutePath, corners, bounds, sourcePath = path, name = name))
+        InspectResult(label, raster = RasterPreview(out.absolutePath, corners, bounds, sourcePath = path, name = name, width = w, height = h))
     } catch (t: Throwable) {
         InspectResult("$name · $title failed: ${t.message ?: t.javaClass.simpleName}")
     }
@@ -414,7 +493,7 @@ private fun publishToDownloads(context: Context, file: File, displayName: String
 }
 
 private fun fmt(v: Double): String {
-    val a = kotlin.math.abs(v)
+    val a = abs(v)
     return when {
         a >= 1000 -> String.format(Locale.US, "%.0f", v)
         a >= 1 -> String.format(Locale.US, "%.3f", v)
@@ -423,25 +502,21 @@ private fun fmt(v: Double): String {
     }
 }
 
-private fun addVectorOverlay(map: MapLibreMap, geojson: String) {
+private fun addVectorOverlay(map: MapLibreMap, id: String, geojson: String) {
     val style = map.style ?: return
     try {
         val env = JSONObject(geojson)
         val fc = env.getString("geojson")
         val bbox = env.getJSONArray("bbox")
-        listOf("user_vec_line", "user_vec_pt").forEach { id ->
-            style.getLayer(id)?.let { style.removeLayer(it) }
-        }
-        style.getSource("user_vec")?.let { style.removeSource(it) }
-        style.addSource(GeoJsonSource("user_vec", fc))
+        style.addSource(GeoJsonSource(id, fc))
         style.addLayer(
-            LineLayer("user_vec_line", "user_vec").withProperties(
+            LineLayer("${id}_line", id).withProperties(
                 lineColor("#E8A33D"),
                 lineWidth(2f)
             )
         )
         style.addLayer(
-            CircleLayer("user_vec_pt", "user_vec").withProperties(
+            CircleLayer("${id}_pt", id).withProperties(
                 circleRadius(5f),
                 circleColor("#F2E9DA"),
                 circleStrokeColor("#E8A33D"),
@@ -457,13 +532,9 @@ private fun addVectorOverlay(map: MapLibreMap, geojson: String) {
     }
 }
 
-private fun addRasterOverlay(map: MapLibreMap, r: RasterPreview) {
+private fun addRasterOverlay(map: MapLibreMap, id: String, r: RasterPreview) {
     val style = map.style ?: return
     try {
-        listOf("user_raster_layer").forEach { id ->
-            style.getLayer(id)?.let { style.removeLayer(it) }
-        }
-        style.getSource("user_raster")?.let { style.removeSource(it) }
         val bmp = BitmapFactory.decodeFile(r.pngPath) ?: return
         val quad = LatLngQuad(
             LatLng(r.corners[0].first, r.corners[0].second),
@@ -471,14 +542,32 @@ private fun addRasterOverlay(map: MapLibreMap, r: RasterPreview) {
             LatLng(r.corners[2].first, r.corners[2].second),
             LatLng(r.corners[3].first, r.corners[3].second)
         )
-        style.addSource(ImageSource("user_raster", quad, bmp))
-        val layer = RasterLayer("user_raster_layer", "user_raster").withProperties(rasterOpacity(0.82f))
-        style.addLayerBelow(layer, "permit_fill")
+        style.addSource(ImageSource(id, quad, bmp))
+        style.addLayer(RasterLayer("${id}_layer", id).withProperties(rasterOpacity(0.85f)))
         val bounds = LatLngBounds.Builder()
             .include(LatLng(r.bounds[3], r.bounds[0]))
             .include(LatLng(r.bounds[1], r.bounds[2]))
             .build()
         map.animateCamera(CameraUpdateFactory.newLatLngBounds(bounds, 80))
+    } catch (_: Exception) {
+    }
+}
+
+private fun replaceRasterOverlay(map: MapLibreMap, id: String, r: RasterPreview) {
+    val style = map.style ?: return
+    try {
+        style.getLayer("${id}_layer")?.let { style.removeLayer(it) }
+        style.getSource(id)?.let { style.removeSource(it) }
+        val layer = RasterLayer("${id}_layer", id)
+        val bmp = BitmapFactory.decodeFile(r.pngPath) ?: return
+        val quad = LatLngQuad(
+            LatLng(r.corners[0].first, r.corners[0].second),
+            LatLng(r.corners[1].first, r.corners[1].second),
+            LatLng(r.corners[2].first, r.corners[2].second),
+            LatLng(r.corners[3].first, r.corners[3].second)
+        )
+        style.addSource(ImageSource(id, quad, bmp))
+        style.addLayer(layer.withProperties(rasterOpacity(0.85f)))
     } catch (_: Exception) {
     }
 }
@@ -508,7 +597,7 @@ private fun TopBar(onOpen: () -> Unit) {
             Spacer(Modifier.width(10.dp))
             Column(Modifier.weight(1f)) {
                 Text("OsHeN GeoLab", color = Sand, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
-                Text("Geology · Remote sensing · Offline", color = SandDim, fontSize = 11.sp)
+                Text("GIS · Remote sensing · Offline · Worldwide", color = SandDim, fontSize = 11.sp)
             }
             Surface(
                 onClick = onOpen,
@@ -617,12 +706,34 @@ private fun StatusChip(text: String, modifier: Modifier = Modifier) {
 }
 
 @Composable
-private fun ScaleBar(modifier: Modifier = Modifier) {
+private fun ScaleBar(lat: Double, zoom: Double, modifier: Modifier = Modifier) {
+    // metres per dp (MapLibre world = 512 dp at zoom 0)
+    val mPerDp = 78271.517 * cos(Math.toRadians(lat.coerceIn(-85.0, 85.0))) / 2.0.pow(zoom)
+    val raw = mPerDp * 88.0
+    val nice = niceDistance(raw)
+    val barDp = (nice / mPerDp).coerceIn(18.0, 140.0)
     Column(modifier) {
-        Box(Modifier.width(86.dp).height(2.dp).background(Sand))
+        Box(Modifier.width(barDp.dp).height(2.dp).background(Sand))
         Spacer(Modifier.height(3.dp))
-        Text("~5 km", color = Sand, fontSize = 11.sp)
+        Text(
+            if (nice >= 1000) "${fmt(nice / 1000)} km" else "${fmt(nice)} m",
+            color = Sand,
+            fontSize = 11.sp
+        )
     }
+}
+
+private fun niceDistance(raw: Double): Double {
+    if (raw <= 0 || !raw.isFinite()) return 0.0
+    val exp = kotlin.math.floor(kotlin.math.log10(raw))
+    val base = 10.0.pow(exp)
+    val f = raw / base
+    val nice = when {
+        f >= 5 -> 5.0
+        f >= 2 -> 2.0
+        else -> 1.0
+    }
+    return nice * base
 }
 
 @Composable
@@ -648,16 +759,13 @@ private fun SheetScaffold(
 
 @Composable
 private fun LayersSheet(
-    showPermit: Boolean,
-    showVeins: Boolean,
-    showClusters: Boolean,
-    onPermit: (Boolean) -> Unit,
-    onVeins: (Boolean) -> Unit,
-    onClusters: (Boolean) -> Unit,
+    layers: List<LayerEntry>,
     openedFile: String?,
-    onOpen: () -> Unit
+    onOpen: () -> Unit,
+    onToggle: (LayerEntry, Boolean) -> Unit,
+    onRemove: (LayerEntry) -> Unit
 ) {
-    SheetScaffold(title = "Layers", subtitle = "MapLibre map · GDAL 3.12 native · band math + full-res GeoTIFF export") {
+    SheetScaffold(title = "Layers", subtitle = "Opened layers from any location on Earth · projected to WGS84") {
         Surface(
             onClick = onOpen,
             color = Ink3,
@@ -667,37 +775,58 @@ private fun LayersSheet(
             Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
                 Text("Open file…", color = Amber, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                 Text(
-                    openedFile ?: "GeoTIFF, COG, GeoPackage, KML, GeoJSON · draws on the map",
+                    openedFile ?: "GeoTIFF, COG, GeoPackage, Shapefile zip, KML, GeoJSON · any CRS, any country",
                     color = SandDim,
                     fontSize = 12.sp
                 )
             }
         }
         Spacer(Modifier.height(8.dp))
-        LayerRow("Permit boundary", "GeoJSON · demo · 52.8 km²", Sand, showPermit, onPermit)
-        LayerRow("Veins & trenches", "GeoJSON · demo · 3 lines", Amber, showVeins, onVeins)
-        LayerRow("K2 / K3 / T04", "GeoJSON · demo points", Clay, showClusters, onClusters)
-        LayerRow("Sentinel-2 · true colour", "10 m · 10 Dec 2026", Moss, false, {})
+        if (layers.isEmpty()) {
+            Text(
+                "No layers yet. Open a vector or raster file — it is drawn on the map and appears here.",
+                color = SandDim,
+                fontSize = 12.sp,
+                lineHeight = 17.sp,
+                modifier = Modifier.padding(top = 6.dp)
+            )
+        }
+        layers.forEach { entry ->
+            LayerRow(entry, onToggle, onRemove)
+        }
     }
 }
 
 @Composable
-private fun LayerRow(name: String, sub: String, color: Color, on: Boolean, onChange: (Boolean) -> Unit) {
+private fun LayerRow(entry: LayerEntry, onToggle: (LayerEntry, Boolean) -> Unit, onRemove: (LayerEntry) -> Unit) {
     Row(
         modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Box(Modifier.size(12.dp).clip(CircleShape).background(color))
+        Box(Modifier.size(12.dp).clip(CircleShape).background(entry.color))
         Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
-            Text(name, color = Sand, fontSize = 15.sp)
-            Text(sub, color = SandDim, fontSize = 12.sp)
+            Text(entry.name, color = Sand, fontSize = 14.sp, maxLines = 1)
+            Text(entry.sub, color = SandDim, fontSize = 11.sp, maxLines = 2)
         }
         Switch(
-            checked = on,
-            onCheckedChange = onChange,
+            checked = entry.visible,
+            onCheckedChange = { onToggle(entry, it) },
             colors = SwitchDefaults.colors(checkedThumbColor = Ink, checkedTrackColor = Amber)
         )
+        Spacer(Modifier.width(4.dp))
+        Surface(
+            onClick = { onRemove(entry) },
+            color = Ink3,
+            shape = RoundedCornerShape(50)
+        ) {
+            Text(
+                "✕",
+                color = SandDim,
+                fontSize = 13.sp,
+                modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
+            )
+        }
     }
 }
 
@@ -717,12 +846,12 @@ private fun ToolsSheet(
         else "Open a raster (GeoTIFF / COG) to run these tools"
     ) {
         ToolGroup(
-            "Spectral indices (ASTER / general)",
+            "Band ratio presets (ASTER 07XT band order)",
             if (rasterLoaded) listOf(
-                ToolItem("Al-OH  B5/B6", "B5/B6", "Al-OH ratio (B5/B6)"),
-                ToolItem("Kaolinite  B7/B6", "B7/B6", "Kaolinite ratio (B7/B6)"),
-                ToolItem("Ferrous  B5/B4", "B5/B4", "Ferrous iron ratio (B5/B4)"),
-                ToolItem("Iron ox  B2/B1", "B2/B1", "Iron oxide ratio (B2/B1)"),
+                ToolItem("B5 / B6  (Al-OH)", "B5/B6", "Ratio B5/B6"),
+                ToolItem("B7 / B6  (Kaolinite)", "B7/B6", "Ratio B7/B6"),
+                ToolItem("B5 / B4  (Ferrous)", "B5/B4", "Ratio B5/B4"),
+                ToolItem("B2 / B1  (Iron oxide)", "B2/B1", "Ratio B2/B1"),
                 ToolItem("NDVI  (B4-B3)/(B4+B3)", "(B4-B3)/(B4+B3)", "NDVI (B4-B3)/(B4+B3)"),
                 ToolItem("NDWI  (B3-B5)/(B3+B5)", "(B3-B5)/(B3+B5)", "NDWI (B3-B5)/(B3+B5)")
             ) else emptyList(),
@@ -738,7 +867,7 @@ private fun ToolsSheet(
         )
 
         Text(
-            "CUSTOM BAND MATH",
+            "CUSTOM BAND MATH — ANY SENSOR (LANDSAT, SENTINEL-2, ASTER, DEM…)",
             color = SandDim,
             fontSize = 11.sp,
             fontWeight = FontWeight.SemiBold,
@@ -750,7 +879,7 @@ private fun ToolsSheet(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(14.dp),
             singleLine = true,
-            placeholder = { Text("e.g. (B5-B6)/(B5+B6) · sqrt(B4^2+B5^2) · B5/B6", color = SandDim, fontSize = 12.sp) },
+            placeholder = { Text("e.g. (B8-B4)/(B8+B4) · (B5-B6)/(B5+B6) · sqrt(B4^2+B5^2)", color = SandDim, fontSize = 12.sp) },
             colors = OutlinedTextFieldDefaults.colors(
                 focusedBorderColor = Amber,
                 unfocusedBorderColor = Line,
@@ -793,7 +922,7 @@ private fun ToolsSheet(
         }
         Spacer(Modifier.height(6.dp))
         Text(
-            "Open keys 1–7 are the source raster's bands (ASTER 07XT: B1 0.56 µm VNIR … B7 2.26 µm SWIR, order per file header).",
+            "B1…Bn are the source raster's bands in file order. Use the custom formula for any sensor or index; the formula is evaluated per pixel from the file's own bands, whatever the projection or country.",
             color = SandDim,
             fontSize = 11.sp,
             lineHeight = 16.sp
@@ -842,13 +971,13 @@ private fun ToolGroup(group: String, tools: List<ToolItem>, onAnalyze: (String, 
 @Composable
 private fun AiSheet() {
     var question by remember { mutableStateOf("") }
-    SheetScaffold(title = "AI assistant", subtitle = "Agent arrives in M5 · it drives the same tools you tap") {
+    SheetScaffold(title = "AI assistant", subtitle = "Offline agent arrives in M5 · it drives the same tools you tap") {
         OutlinedTextField(
             value = question,
             onValueChange = { question = it },
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(14.dp),
-            placeholder = { Text("Ask GeoLab… e.g. Al-OH ratio on ASTER", color = SandDim, fontSize = 13.sp) },
+            placeholder = { Text("Ask GeoLab… e.g. compute NDVI on the open raster", color = SandDim, fontSize = 13.sp) },
             colors = OutlinedTextFieldDefaults.colors(
                 focusedBorderColor = Amber,
                 unfocusedBorderColor = Line,
@@ -867,7 +996,7 @@ private fun AiSheet() {
         }
         Spacer(Modifier.height(12.dp))
         Text(
-            "Planned: local Gemma 4 E4B via LiteRT-LM, optional cloud key. It will understand the request, call the tools, and show every step on the map.",
+            "Planned: local LLM via LiteRT-LM, optional cloud key. It will understand the request, call the tools, and show every step on the map.",
             color = SandDim,
             fontSize = 12.sp,
             lineHeight = 17.sp

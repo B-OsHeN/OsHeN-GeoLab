@@ -16,18 +16,21 @@ import org.maplibre.android.maps.Style
 
 /**
  * MapLibre Native map hosted in Compose. Fully offline: the style JSON comes from
- * assets (no tile server, no glyphs).
+ * assets (empty obsidian canvas, no tile server, no glyphs). Any global location:
+ * opened rasters/vectors are projected to WGS84 and drawn as overlays.
  */
 @Composable
 fun GeoMap(
     styleJson: String,
     modifier: Modifier = Modifier,
     onReady: (MapLibreMap) -> Unit = {},
-    onTap: (lat: Double, lon: Double, feature: String?) -> Unit = { _, _, _ -> }
+    onCamera: (lat: Double, lon: Double, zoom: Double) -> Unit = { _, _, _ -> },
+    onTap: (lat: Double, lon: Double) -> Unit = { _, _ -> }
 ) {
     val context = LocalContext.current
     val mapView = remember { MapView(context) }
     val currentOnReady = rememberUpdatedState(onReady)
+    val currentOnCamera = rememberUpdatedState(onCamera)
     val currentOnTap = rememberUpdatedState(onTap)
 
     DisposableEffect(Unit) {
@@ -47,25 +50,23 @@ fun GeoMap(
             mapView.getMapAsync { map ->
                 map.setStyle(Style.Builder().fromJson(styleJson)) {
                     currentOnReady.value(map)
+                    val pos = map.cameraPosition
+                    currentOnCamera.value(pos.target.latitude, pos.target.longitude, pos.zoom)
                 }
                 map.moveCamera(
                     CameraUpdateFactory.newCameraPosition(
                         CameraPosition.Builder()
-                            .target(LatLng(30.703, -5.193))
-                            .zoom(11.5)
+                            .target(LatLng(20.0, 0.0))
+                            .zoom(1.4)
                             .build()
                     )
                 )
+                map.addOnCameraIdleListener {
+                    val pos = map.cameraPosition
+                    currentOnCamera.value(pos.target.latitude, pos.target.longitude, pos.zoom)
+                }
                 map.addOnMapClickListener { latLng ->
-                    val feature = try {
-                        val point = map.projection.toScreenLocation(latLng)
-                        map.queryRenderedFeatures(point, "clusters_circle")
-                            .firstOrNull()
-                            ?.getStringProperty("name")
-                    } catch (_: Exception) {
-                        null
-                    }
-                    currentOnTap.value(latLng.latitude, latLng.longitude, feature)
+                    currentOnTap.value(latLng.latitude, latLng.longitude)
                     true
                 }
             }
