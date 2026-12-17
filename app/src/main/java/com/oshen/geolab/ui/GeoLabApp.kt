@@ -1761,3 +1761,164 @@ private fun AiSheet(aiLog: List<String>, onAsk: (String) -> Unit) {
         )
     }
 }
+
+@Composable
+private fun FieldButton(title: String, sub: String, accent: Color, onClick: () -> Unit, modifier: Modifier = Modifier) {
+    Surface(onClick = onClick, color = Ink3, shape = RoundedCornerShape(12.dp), modifier = modifier) {
+        Column(Modifier.padding(horizontal = 10.dp, vertical = 9.dp)) {
+            Text(title, color = accent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+            Text(sub, color = SandDim, fontSize = 10.sp)
+        }
+    }
+}
+
+private fun lastKnownLocation(lm: LocationManager): Pair<Double, Double>? {
+    for (provider in listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)) {
+        try {
+            val l = lm.getLastKnownLocation(provider)
+            if (l != null) return l.latitude to l.longitude
+        } catch (_: SecurityException) {
+        } catch (_: Exception) {
+        }
+    }
+    return null
+}
+
+private fun haversineMeters(a: Pair<Double, Double>, b: Pair<Double, Double>): Double {
+    val r = 6371008.8
+    val lat1 = Math.toRadians(a.first)
+    val lat2 = Math.toRadians(b.first)
+    val dLat = lat2 - lat1
+    val dLon = Math.toRadians(b.second - a.second)
+    val h = kotlin.math.sin(dLat / 2) * kotlin.math.sin(dLat / 2) +
+        kotlin.math.cos(lat1) * kotlin.math.cos(lat2) * kotlin.math.sin(dLon / 2) * kotlin.math.sin(dLon / 2)
+    return 2 * r * kotlin.math.asin(kotlin.math.sqrt(h.coerceIn(0.0, 1.0)))
+}
+
+private fun measureDistance(pts: List<Pair<Double, Double>>): Double {
+    var d = 0.0
+    for (i in 1 until pts.size) d += haversineMeters(pts[i - 1], pts[i])
+    return d
+}
+
+private fun measureArea(pts: List<Pair<Double, Double>>): Double {
+    if (pts.size < 3) return 0.0
+    val lat0 = Math.toRadians(pts.map { it.first }.average())
+    val mPerDegLat = 111132.92
+    val mPerDegLon = 111412.84 * kotlin.math.cos(lat0)
+    var sum = 0.0
+    for (i in pts.indices) {
+        val a = pts[i]
+        val b = pts[(i + 1) % pts.size]
+        val ax = a.second * mPerDegLon
+        val ay = a.first * mPerDegLat
+        val bx = b.second * mPerDegLon
+        val by = b.first * mPerDegLat
+        sum += ax * by - bx * ay
+    }
+    return kotlin.math.abs(sum) / 2.0
+}
+
+private fun writeCsvToDownloads(context: Context, fileName: String, content: String): String {
+    return try {
+        val dir = File(context.cacheDir, "exports").apply { mkdirs() }
+        val f = File(dir, fileName)
+        f.writeText(content)
+        publishToDownloads(context, f, fileName, "text/csv")
+        "Saved CSV → $fileName (${content.lines().size - 1} rows) in Download/OsHeN-GeoLab"
+    } catch (t: Throwable) {
+        "CSV export failed: ${t.message ?: t.javaClass.simpleName}"
+    }
+}
+
+@Suppress("DEPRECATION")
+private fun ensureFieldLayers(map: MapLibreMap) {
+    val style = map.style ?: return
+    try {
+        if (style.getSource("field_wp") == null) {
+            style.addSource(GeoJsonSource("field_wp", "{\"type\":\"FeatureCollection\",\"features\":[]}"))
+            style.addLayer(
+                CircleLayer("field_wp_layer", "field_wp").withProperties(
+                    circleRadius(6f),
+                    circleColor("#F2E9DA"),
+                    circleStrokeColor("#E8A33D"),
+                    circleStrokeWidth(2f)
+                )
+            )
+        }
+        if (style.getSource("field_track") == null) {
+            style.addSource(GeoJsonSource("field_track", "{\"type\":\"FeatureCollection\",\"features\":[]}"))
+            style.addLayer(
+                LineLayer("field_track_layer", "field_track").withProperties(
+                    lineColor("#3FB8AF"),
+                    lineWidth(3f)
+                )
+            )
+        }
+        if (style.getSource("field_measure") == null) {
+            style.addSource(GeoJsonSource("field_measure", "{\"type\":\"FeatureCollection\",\"features\":[]}"))
+            style.addLayer(
+                LineLayer("field_measure_layer", "field_measure").withProperties(
+                    lineColor("#E8A33D"),
+                    lineWidth(2.5f)
+                )
+            )
+            style.addSource(GeoJsonSource("field_measure_pts", "{\"type\":\"FeatureCollection\",\"features\":[]}"))
+            style.addLayer(
+                CircleLayer("field_measure_pts_layer", "field_measure_pts").withProperties(
+                    circleRadius(4.5f),
+                    circleColor("#E8A33D"),
+                    circleStrokeColor("#12171D"),
+                    circleStrokeWidth(1.5f)
+                )
+            )
+        }
+    } catch (_: Exception) {
+    }
+}
+
+private fun pushFieldOverlays(
+    map: MapLibreMap,
+    waypoints: List<Waypoint>,
+    track: List<Pair<Double, Double>>,
+    measurePts: List<Pair<Double, Double>>
+) {
+    val style = map.style ?: return
+    try {
+        val wpFeatures = org.json.JSONArray()
+        waypoints.forEach { w ->
+            val f = JSONObject()
+            f.put("type", "Feature")
+            f.put("properties", JSONObject().put("name", w.name))
+            f.put("geometry", JSONObject().put("type", "Point").put("coordinates", org.json.JSONArray().put(w.lon).put(w.lat)))
+            wpFeatures.put(f)
+        }
+        style.getSourceAs<GeoJsonSource>("field_wp")?.setGeoJson(JSONObject().put("type", "FeatureCollection").put("features", wpFeatures).toString())
+
+        val trackFeatures = org.json.JSONArray()
+        if (track.size >= 2) {
+            val coords = org.json.JSONArray()
+            track.forEach { coords.put(org.json.JSONArray().put(it.second).put(it.first)) }
+            val f = JSONObject().put("type", "Feature").put("properties", JSONObject())
+                .put("geometry", JSONObject().put("type", "LineString").put("coordinates", coords))
+            trackFeatures.put(f)
+        }
+        style.getSourceAs<GeoJsonSource>("field_track")?.setGeoJson(JSONObject().put("type", "FeatureCollection").put("features", trackFeatures).toString())
+
+        val mFeatures = org.json.JSONArray()
+        val mPts = org.json.JSONArray()
+        if (measurePts.size >= 2) {
+            val coords = org.json.JSONArray()
+            measurePts.forEach { coords.put(org.json.JSONArray().put(it.second).put(it.first)) }
+            mFeatures.put(JSONObject().put("type", "Feature").put("properties", JSONObject())
+                .put("geometry", JSONObject().put("type", "LineString").put("coordinates", coords)))
+        }
+        measurePts.forEach { p ->
+            mPts.put(JSONObject().put("type", "Feature").put("properties", JSONObject())
+                .put("geometry", JSONObject().put("type", "Point").put("coordinates", org.json.JSONArray().put(p.second).put(p.first))))
+        }
+        style.getSourceAs<GeoJsonSource>("field_measure")?.setGeoJson(JSONObject().put("type", "FeatureCollection").put("features", mFeatures).toString())
+        style.getSourceAs<GeoJsonSource>("field_measure_pts")?.setGeoJson(JSONObject().put("type", "FeatureCollection").put("features", mPts).toString())
+    } catch (_: Exception) {
+    }
+}
