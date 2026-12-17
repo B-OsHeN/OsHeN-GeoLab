@@ -7,7 +7,14 @@ import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
 import android.content.Intent
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas as AndroidCanvas
+import android.graphics.Color as AndroidColor
+import android.graphics.Paint
+import android.graphics.Rect
+import android.graphics.Typeface
+import android.graphics.pdf.PdfDocument
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -278,6 +285,28 @@ fun GeoLabApp() {
             }
         }
     }
+    val makeReport: () -> Unit = {
+        val map = mapRef.value
+        if (map == null) {
+            openedFile = "Map is not ready yet"
+        } else {
+            openedFile = "Rendering map report…"
+            map.snapshot(object : MapLibreMap.SnapshotReadyCallback {
+                override fun onSnapshotReady(snapshot: Bitmap) {
+                    val layerNames = layers.map { it.name }
+                    val wp = waypoints.toList()
+                    val tr = track.toList()
+                    val mp = measurePts.toList()
+                    val camInfo = String.format(Locale.US, "Centre %.4f°, %.4f° · zoom %.2f", camLat, camLon, camZoom)
+                    scope.launch {
+                        openedFile = withContext(Dispatchers.IO) {
+                            saveMapReport(context, snapshot, layerNames, wp, tr, mp, camInfo)
+                        }
+                    }
+                }
+            })
+        }
+    }
     DisposableEffect(Unit) {
         onDispose {
             if (tracking) try { locManager.removeUpdates(trackListener) } catch (_: Exception) {}
@@ -532,7 +561,8 @@ fun GeoLabApp() {
                     onMeasureClear = clearField,
                     onExportWaypoints = exportWaypoints,
                     onExportTrack = exportTrack,
-                    onExportDxf = exportDxf
+                    onExportDxf = exportDxf,
+                    onReport = makeReport
                 )
                 Tab.AI -> AiSheet()
             }
@@ -746,6 +776,104 @@ private fun publishToDownloads(context: Context, file: File, displayName: String
         }
     } catch (t: Throwable) {
         file.absolutePath
+    }
+}
+
+private fun saveMapReport(
+    context: Context,
+    snapshot: Bitmap,
+    layerNames: List<String>,
+    waypoints: List<Waypoint>,
+    track: List<Pair<Double, Double>>,
+    measure: List<Pair<Double, Double>>,
+    camInfo: String
+): String {
+    return try {
+        val dir = File(context.cacheDir, "exports").apply { mkdirs() }
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val pngName = "geolab_map_${stamp}.png"
+        val pdfName = "geolab_report_${stamp}.pdf"
+        val pngFile = File(dir, pngName)
+        pngFile.outputStream().use { out -> snapshot.compress(Bitmap.CompressFormat.PNG, 100, out) }
+        publishToDownloads(context, pngFile, pngName, "image/png")
+
+        val pageW = 595
+        val pageH = 842
+        val doc = PdfDocument()
+        val page = doc.startPage(PdfDocument.PageInfo.Builder(pageW, pageH, 1).build())
+        val canvas: AndroidCanvas = page.canvas
+        canvas.drawColor(AndroidColor.WHITE)
+        val dark = Paint().apply { color = AndroidColor.rgb(18, 23, 29) }
+        val grey = Paint().apply { color = AndroidColor.rgb(90, 98, 108) }
+        val title = Paint().apply {
+            color = AndroidColor.rgb(18, 23, 29)
+            textSize = 20f
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            isAntiAlias = true
+        }
+        val body = Paint().apply {
+            color = AndroidColor.rgb(40, 46, 54)
+            textSize = 10f
+            isAntiAlias = true
+        }
+        val small = Paint().apply {
+            color = AndroidColor.rgb(90, 98, 108)
+            textSize = 8.5f
+            isAntiAlias = true
+        }
+        canvas.drawText("OsHeN GeoLab · Map Report", 36f, 46f, title)
+        canvas.drawText(SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date()) + " · " + camInfo, 36f, 62f, small)
+
+        // map frame
+        val mapLeft = 36f
+        val mapTop = 78f
+        val mapW = (pageW - 72).toFloat()
+        val mapH = mapW * snapshot.height.toFloat() / snapshot.width.coerceAtLeast(1)
+        val drawH = minOf(mapH, 470f)
+        val drawW = drawH * snapshot.width.toFloat() / snapshot.height.coerceAtLeast(1)
+        val offX = mapLeft + (mapW - drawW) / 2f
+        canvas.drawRect(mapLeft - 1f, mapTop - 1f, mapLeft + mapW + 1f, mapTop + drawH + 1f, dark)
+        canvas.drawBitmap(snapshot, Rect(0, 0, snapshot.width, snapshot.height), Rect(offX.toInt(), mapTop.toInt(), (offX + drawW).toInt(), (mapTop + drawH).toInt()), Paint().apply { isFilterBitmap = true })
+
+        var y = mapTop + drawH + 24f
+        canvas.drawText("Layers (${layerNames.size})", 36f, y, Paint(body).apply { typeface = Typeface.DEFAULT_BOLD })
+        y += 14f
+        if (layerNames.isEmpty()) {
+            canvas.drawText("No layers loaded", 36f, y, body)
+            y += 13f
+        } else {
+            layerNames.take(8).forEach { n ->
+                canvas.drawText("• " + n.take(90), 36f, y, body)
+                y += 13f
+            }
+        }
+        y += 6f
+        canvas.drawText("Field data", 36f, y, Paint(body).apply { typeface = Typeface.DEFAULT_BOLD })
+        y += 14f
+        canvas.drawText("Waypoints: ${waypoints.size} · Track points: ${track.size} · Measure points: ${measure.size}", 36f, y, body)
+        y += 13f
+        if (measure.size >= 2) {
+            canvas.drawText(String.format(Locale.US, "Measured line: %.2f km · polygon: %.3f km²", measureDistance(measure) / 1000.0, measureArea(measure) / 1e6), 36f, y, body)
+            y += 13f
+        }
+        if (waypoints.isNotEmpty()) {
+            y += 4f
+            waypoints.take(10).forEach { w ->
+                if (y < pageH - 40) {
+                    canvas.drawText(String.format(Locale.US, "%s  %.5f°, %.5f°  %s", w.name, w.lat, w.lon, w.time), 36f, y, small)
+                    y += 11f
+                }
+            }
+        }
+        canvas.drawText("Coordinates: WGS84 · Generated offline on device", 36f, pageH - 28f, grey.apply { textSize = 8f })
+        doc.finishPage(page)
+        val pdfFile = File(dir, pdfName)
+        pdfFile.outputStream().use { out -> doc.writeTo(out) }
+        doc.close()
+        publishToDownloads(context, pdfFile, pdfName, "application/pdf")
+        "Saved map report → Download/OsHeN-GeoLab/$pdfName + $pngName"
+    } catch (t: Throwable) {
+        "Report failed: ${t.message ?: t.javaClass.simpleName}"
     }
 }
 
@@ -1122,7 +1250,8 @@ private fun ToolsSheet(
     onMeasureClear: () -> Unit,
     onExportWaypoints: () -> Unit,
     onExportTrack: () -> Unit,
-    onExportDxf: () -> Unit
+    onExportDxf: () -> Unit,
+    onReport: () -> Unit
 ) {
     var custom by remember { mutableStateOf("") }
     val toolScope = rememberCoroutineScope()
@@ -1158,6 +1287,7 @@ private fun ToolsSheet(
                 FieldButton("Export track CSV", "Download/OsHeN-GeoLab", SandDim, onExportTrack, Modifier.weight(1f))
             }
             FieldButton("Export DXF (vectors + field data)", "AutoCAD R12 · WGS84 degrees · Download/OsHeN-GeoLab", SandDim, onExportDxf, Modifier.fillMaxWidth())
+            FieldButton("Map report (PDF + PNG)", "Map snapshot + layers & field summary · Download/OsHeN-GeoLab", Amber, onReport, Modifier.fillMaxWidth())
         }
         Spacer(Modifier.height(6.dp))
 
