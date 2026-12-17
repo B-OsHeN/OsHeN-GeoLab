@@ -4,7 +4,7 @@ Native Android GIS + remote-sensing app: QGIS-class viewer and raster analysis,
 ENVI-style spectral tools, field/work tools and an on-device AI agent.
 Own branding, English UI, fully offline. Global: works with any location, projection or sensor — not tied to any study area.
 
-**Status:** M3 — offline global map (any place on Earth, empty start — no demo data), GDAL 3.12 native vector/raster loading from any CRS, band-ratio presets + custom band math for any sensor, hillshade/slope, preview overlay, full-resolution GeoTIFF export, Rust spectral core (SAM, continuum removal, PCA) with bundled USGS Spectral Library v7 SQLite (1553 spectra) and sensor-aware SAM scene matching (ASTER / Landsat 8-9 / Sentinel-2).
+**Status:** M3 — offline global map (any place on Earth, empty start — no demo data), GDAL 3.12 native vector/raster loading from any CRS, band-ratio presets + custom band math for any sensor, hillshade/slope, preview overlay, full-resolution GeoTIFF export, Rust spectral core (SAM, continuum removal, PCA) with bundled USGS v7 + ECOSTRESS spectral library SQLite (2494 spectra), sensor-aware SAM scene matching (ASTER / Landsat 8-9 / Sentinel-2), continuum-removal spectrum plot and PCA composite (PC1/2/3) map preview.
 
 ## Stack
 - Kotlin + Jetpack Compose + Material 3 (dark obsidian/amber theme)

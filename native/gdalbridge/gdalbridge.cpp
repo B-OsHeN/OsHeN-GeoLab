@@ -272,10 +272,8 @@ Java_com_oshen_geolab_nativebridge_GdalBridge_rasterPng(JNIEnv *env, jobject, js
     }
     if (ct != nullptr) OCTDestroyCoordinateTransformation(ct);
     if (!cornerOk || !(maxLon - minLon < 350.0) || std::isnan(minLat)) {
-        // No usable georeference: fall back to a neutral box (should not happen for georeferenced files)
-        minLon = -5.25; maxLon = -5.13; minLat = 30.65; maxLat = 30.74;
-        lons[0] = minLon; lons[1] = maxLon; lons[2] = maxLon; lons[3] = minLon;
-        lats[0] = maxLat; lats[1] = maxLat; lats[2] = minLat; lats[3] = minLat;
+        GDALClose(ds);
+        return env->NewStringUTF("{\"ok\":false,\"error\":\"raster has no usable georeference\"}");
     }
 
     int outW = w, outH = h;
@@ -1267,5 +1265,173 @@ Java_com_oshen_geolab_nativebridge_GdalBridge_pcaRun(JNIEnv *env, jobject,
         out += "]";
     }
     out += "]}";
+    return env->NewStringUTF(out.c_str());
+}
+
+// ---------------------------------------------------------------------------
+// M3b: PCA composite preview (PC1 -> red, PC2 -> green, PC3 -> blue)
+// ---------------------------------------------------------------------------
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_oshen_geolab_nativebridge_GdalBridge_pcaPreview(JNIEnv *env, jobject, jstring jpath, jstring joutPng) {
+    if (jpath == nullptr || joutPng == nullptr) return env->NewStringUTF("{\"ok\":false,\"error\":\"bad args\"}");
+    std::string path = jstr(env, jpath);
+    std::string outPng = jstr(env, joutPng);
+    GDALAllRegister();
+    GDALDatasetH ds = GDALOpenEx(path.c_str(), GDAL_OF_READONLY | GDAL_OF_RASTER, nullptr, nullptr, nullptr);
+    if (ds == nullptr) {
+        std::string e = std::string("{\"ok\":false,\"error\":\"") + jsonEscape(CPLGetLastErrorMsg()) + "\"}";
+        return env->NewStringUTF(e.c_str());
+    }
+    int w = GDALGetRasterXSize(ds), h = GDALGetRasterYSize(ds), nb = GDALGetRasterCount(ds);
+    if (w <= 0 || h <= 0 || nb < 2) {
+        GDALClose(ds);
+        return env->NewStringUTF("{\"ok\":false,\"error\":\"PCA needs a multi-band raster (>=2 bands)\"}");
+    }
+    double gt[6] = {0, 1, 0, 0, 0, 1};
+    GDALGetGeoTransform(ds, gt);
+    OGRCoordinateTransformationH ct = makeToWgs84((OGRSpatialReferenceH) GDALGetSpatialRef(ds));
+    double px[4] = {0, (double) w, (double) w, 0};
+    double py[4] = {0, 0, (double) h, (double) h};
+    double lats[4], lons[4];
+    double minLon = 1e300, minLat = 1e300, maxLon = -1e300, maxLat = -1e300;
+    bool cornerOk = true;
+    for (int i = 0; i < 4; i++) {
+        double x = gt[0] + px[i] * gt[1] + py[i] * gt[2];
+        double y = gt[3] + px[i] * gt[4] + py[i] * gt[5];
+        if (ct != nullptr && !OCTTransform(ct, 1, &x, &y, nullptr)) cornerOk = false;
+        lons[i] = x; lats[i] = y;
+        minLon = std::min(minLon, x); maxLon = std::max(maxLon, x);
+        minLat = std::min(minLat, y); maxLat = std::max(maxLat, y);
+    }
+    if (ct != nullptr) OCTDestroyCoordinateTransformation(ct);
+    if (!cornerOk || !(maxLon - minLon < 350.0) || std::isnan(minLat)) {
+        GDALClose(ds);
+        return env->NewStringUTF("{\"ok\":false,\"error\":\"raster has no usable georeference\"}");
+    }
+
+    int outW = w, outH = h;
+    const int MAXDIM = 320;
+    if (w > MAXDIM || h > MAXDIM) {
+        double s = (double) MAXDIM / (double) std::max(w, h);
+        outW = std::max(1, (int) std::lround(w * s));
+        outH = std::max(1, (int) std::lround(h * s));
+    }
+    size_t np = (size_t) outW * outH;
+    std::vector<std::vector<float>> bands(nb);
+    std::vector<unsigned char> valid(np, 1);
+    for (int b = 0; b < nb; b++) {
+        GDALRasterBandH band = GDALGetRasterBand(ds, b + 1);
+        bands[b].resize(np);
+        if (GDALRasterIO(band, GF_Read, 0, 0, w, h, bands[b].data(), outW, outH, GDT_Float32, 0, 0) != CE_None) {
+            GDALClose(ds);
+            return env->NewStringUTF("{\"ok\":false,\"error\":\"read failed\"}");
+        }
+        int hnd = 0;
+        double nd = GDALGetRasterNoDataValue(band, &hnd);
+        for (size_t i = 0; i < np; i++) {
+            float v = bands[b][i];
+            if (!std::isfinite(v) || (hnd && (double) v == nd)) valid[i] = 0;
+        }
+    }
+    // pack valid pixels into the PCA matrix
+    std::vector<int> pixIndex;
+    pixIndex.reserve(np);
+    for (size_t i = 0; i < np; i++) if (valid[i]) pixIndex.push_back((int) i);
+    if (pixIndex.size() < 4) {
+        GDALClose(ds);
+        return env->NewStringUTF("{\"ok\":false,\"error\":\"not enough valid pixels\"}");
+    }
+    int npix = (int) pixIndex.size();
+    std::vector<float> data((size_t) npix * nb);
+    for (int p = 0; p < npix; p++) {
+        size_t i = (size_t) pixIndex[p];
+        for (int b = 0; b < nb; b++) data[(size_t) p * nb + b] = bands[b][i];
+    }
+    int ncomp = std::min(3, nb);
+    std::vector<float> scores((size_t) npix * ncomp), loadings((size_t) ncomp * nb), eig(ncomp);
+    if (gl_pca(data.data(), npix, nb, ncomp, scores.data(), loadings.data(), eig.data()) != 0) {
+        GDALClose(ds);
+        return env->NewStringUTF("{\"ok\":false,\"error\":\"PCA failed\"}");
+    }
+    // stretch each PC between 2% and 98%
+    std::vector<float> lo(ncomp), hi(ncomp);
+    for (int c = 0; c < ncomp; c++) {
+        std::vector<float> vals(npix);
+        for (int p = 0; p < npix; p++) vals[p] = scores[(size_t) p * ncomp + c];
+        std::sort(vals.begin(), vals.end());
+        size_t n = vals.size();
+        if (c < 3 && n > 10) {
+            lo[c] = vals[(size_t) (n * 0.02)];
+            hi[c] = vals[std::min(n - 1, (size_t) (n * 0.98))];
+        } else {
+            lo[c] = vals[0];
+            hi[c] = vals[n - 1];
+        }
+        if (!(hi[c] > lo[c])) hi[c] = lo[c] + 1.0f;
+    }
+    std::vector<unsigned char> pr(np, 0), pg(np, 0), pb(np, 0), pa(np, 0);
+    auto ramp = [](float t) -> unsigned char { return (unsigned char) (std::clamp(t, 0.0f, 1.0f) * 255.0f); };
+    for (int p = 0; p < npix; p++) {
+        size_t i = (size_t) pixIndex[p];
+        float t0 = (scores[(size_t) p * ncomp + 0] - lo[0]) / (hi[0] - lo[0]);
+        if (ncomp >= 3) {
+            float t1 = (scores[(size_t) p * ncomp + 1] - lo[1]) / (hi[1] - lo[1]);
+            float t2 = (scores[(size_t) p * ncomp + 2] - lo[2]) / (hi[2] - lo[2]);
+            pr[i] = ramp(t0); pg[i] = ramp(t1); pb[i] = ramp(t2);
+        } else {
+            // 2-band raster: amber ramp on PC1
+            float t = std::clamp(t0, 0.0f, 1.0f);
+            pr[i] = (unsigned char) (12 + t * 238);
+            pg[i] = (unsigned char) (24 + t * 216);
+            pb[i] = (unsigned char) (38 + t * 182);
+        }
+        pa[i] = 235;
+    }
+    GDALDriverH memDrv = GDALGetDriverByName("MEM");
+    GDALDriverH pngDrv = GDALGetDriverByName("PNG");
+    if (memDrv == nullptr || pngDrv == nullptr) {
+        GDALClose(ds);
+        return env->NewStringUTF("{\"ok\":false,\"error\":\"MEM or PNG driver missing\"}");
+    }
+    GDALDatasetH mem = GDALCreate(memDrv, "", outW, outH, 4, GDT_Byte, nullptr);
+    const std::vector<unsigned char> *planes[4] = {&pr, &pg, &pb, &pa};
+    const GDALColorInterp interp[4] = {GCI_RedBand, GCI_GreenBand, GCI_BlueBand, GCI_AlphaBand};
+    for (int b = 0; b < 4; b++) {
+        GDALRasterBandH mb = GDALGetRasterBand(mem, b + 1);
+        GDALSetRasterColorInterpretation(mb, interp[b]);
+        GDALRasterIO(mb, GF_Write, 0, 0, outW, outH, const_cast<unsigned char *>(planes[b]->data()), outW, outH, GDT_Byte, 0, 0);
+    }
+    char **opts = nullptr;
+    opts = CSLSetNameValue(opts, "ZLEVEL", "6");
+    GDALDatasetH png = GDALCreateCopy(pngDrv, outPng.c_str(), mem, FALSE, opts, nullptr, nullptr);
+    CSLDestroy(opts);
+    GDALClose(mem);
+    if (png == nullptr) {
+        GDALClose(ds);
+        return env->NewStringUTF("{\"ok\":false,\"error\":\"PNG write failed\"}");
+    }
+    GDALClose(png);
+    double total = 0.0;
+    for (int c = 0; c < ncomp; c++) total += (double) eig[c];
+    std::string out = "{\"ok\":true,\"width\":" + std::to_string(outW) + ",\"height\":" + std::to_string(outH) +
+                      ",\"ncomp\":" + std::to_string(ncomp) + ",\"eigenvalues\":[";
+    for (int c = 0; c < ncomp; c++) {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "%s%.6g", c ? "," : "", (double) eig[c]);
+        out += buf;
+    }
+    out += "],\"variancePct\":[";
+    for (int c = 0; c < ncomp; c++) {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "%s%.2f", c ? "," : "", total > 0 ? 100.0 * (double) eig[c] / total : 0.0);
+        out += buf;
+    }
+    out += "],\"corners\":[";
+    for (int i = 0; i < 4; i++) {
+        if (i) out += ",";
+        out += "[" + fmtNum(lats[i]) + "," + fmtNum(lons[i]) + "]";
+    }
+    out += "],\"bounds\":[" + fmtNum(minLon) + "," + fmtNum(minLat) + "," + fmtNum(maxLon) + "," + fmtNum(maxLat) + "]}";
+    GDALClose(ds);
     return env->NewStringUTF(out.c_str());
 }

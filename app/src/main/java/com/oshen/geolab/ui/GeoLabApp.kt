@@ -63,6 +63,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.oshen.geolab.nativebridge.GdalBridge
 import com.oshen.geolab.spectral.SensorPreset
+import com.oshen.geolab.spectral.continuumRemovedMean
 import com.oshen.geolab.spectral.formatHits
 import com.oshen.geolab.spectral.matchSceneSpectrum
 import com.oshen.geolab.ui.theme.Amber
@@ -183,6 +184,29 @@ fun GeoLabApp() {
             }
         }
     }
+    val runPca: () -> Unit = {
+        val src = activeRasterPath
+        val targetId = activeRasterLayerId
+        if (src == null || targetId == null) {
+            openedFile = "Open a raster first (Open) — PCA needs a multi-band raster"
+        } else {
+            openedFile = "Computing PCA composite…"
+            scope.launch {
+                val res = withContext(Dispatchers.IO) { pcaRaster(src, activeRasterName) }
+                openedFile = res.label
+                mapRef.value?.let { map ->
+                    res.raster?.let { r ->
+                        replaceRasterOverlay(map, targetId, r)
+                        val i = layers.indexOfFirst { it.id == targetId }
+                        if (i >= 0) {
+                            layers[i] = layers[i].copy(sub = "GeoTIFF · preview: PCA composite · ${r.width} × ${r.height} px")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     val openLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
             try {
@@ -307,7 +331,7 @@ fun GeoLabApp() {
                     onToggle = toggleLayer,
                     onRemove = removeLayer
                 )
-                Tab.Tools -> ToolsSheet(rasterLoaded = activeRasterPath != null, rasterPath = activeRasterPath, onAnalyze = analyze, exportTitle = lastTitle, onExport = exportTif)
+                Tab.Tools -> ToolsSheet(rasterLoaded = activeRasterPath != null, rasterPath = activeRasterPath, onAnalyze = analyze, onPca = runPca, exportTitle = lastTitle, onExport = exportTif)
                 Tab.AI -> AiSheet()
             }
         }
@@ -447,6 +471,34 @@ private fun analyzeRaster(path: String, name: String, title: String, formula: St
         InspectResult(label, raster = RasterPreview(out.absolutePath, corners, bounds, sourcePath = path, name = name, width = w, height = h))
     } catch (t: Throwable) {
         InspectResult("$name · $title failed: ${t.message ?: t.javaClass.simpleName}")
+    }
+}
+
+private fun pcaRaster(path: String, name: String): InspectResult {
+    return try {
+        val out = File(File(path).parentFile ?: File("/"), "pca_preview_${System.nanoTime()}.png")
+        val rjson = GdalBridge.pcaPreview(path, out.absolutePath)
+        val r = JSONObject(rjson)
+        if (!r.optBoolean("ok")) {
+            return InspectResult("$name · PCA failed: ${r.optString("error", "unknown")}")
+        }
+        val c = r.optJSONArray("corners")
+        val b = r.optJSONArray("bounds")
+        if (c == null || c.length() != 4 || b == null || b.length() != 4 || !out.exists()) {
+            return InspectResult("$name · PCA: bad result")
+        }
+        val corners = (0 until 4).map { i ->
+            val pair = c.getJSONArray(i)
+            pair.getDouble(0) to pair.getDouble(1)
+        }
+        val bounds = (0 until 4).map { i -> b.getDouble(i) }
+        val vp = r.optJSONArray("variancePct")
+        val ncomp = r.optInt("ncomp")
+        val vtxt = (0 until (vp?.length() ?: 0)).joinToString(" / ") { String.format(Locale.US, "%.1f%%", vp?.optDouble(it) ?: 0.0) }
+        val label = "$name · PCA composite (PC1→R, PC2→G, PC3→B) · variance $vtxt"
+        InspectResult(label, raster = RasterPreview(out.absolutePath, corners, bounds, sourcePath = path, name = name, width = r.optInt("width"), height = r.optInt("height"), bands = ncomp))
+    } catch (t: Throwable) {
+        InspectResult("$name · PCA failed: ${t.message ?: t.javaClass.simpleName}")
     }
 }
 
@@ -840,6 +892,7 @@ private fun ToolsSheet(
     rasterLoaded: Boolean,
     rasterPath: String?,
     onAnalyze: (String, String) -> Unit,
+    onPca: () -> Unit,
     exportTitle: String,
     onExport: () -> Unit
 ) {
@@ -849,6 +902,8 @@ private fun ToolsSheet(
     var sensor by remember { mutableStateOf(SensorPreset.ASTER) }
     var matching by remember { mutableStateOf(false) }
     var matchText by remember { mutableStateOf("") }
+    var continuum by remember { mutableStateOf<FloatArray?>(null) }
+    var continuumMsg by remember { mutableStateOf("") }
     SheetScaffold(
         title = "Tools",
         subtitle = if (rasterLoaded) "Running on the open raster · preview on map + full-res GeoTIFF export"
@@ -911,7 +966,7 @@ private fun ToolsSheet(
         }
 
         Text(
-            "SPECTRAL LIBRARY · USGS v7 (1553 spectra)",
+            "SPECTRAL LIBRARY · USGS v7 + ECOSTRESS (2494 spectra)",
             color = SandDim,
             fontSize = 11.sp,
             fontWeight = FontWeight.SemiBold,
@@ -977,6 +1032,72 @@ private fun ToolsSheet(
                 )
             }
         }
+        Spacer(Modifier.height(8.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Surface(
+                onClick = onPca,
+                enabled = rasterLoaded,
+                color = if (rasterLoaded) Ink3 else Ink2,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                Text(
+                    "PCA composite (PC1/2/3)",
+                    color = if (rasterLoaded) Amber else SandDim,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 11.dp, horizontal = 4.dp)
+                )
+            }
+            Surface(
+                onClick = {
+                    val path = rasterPath
+                    if (path != null) {
+                        continuumMsg = "Computing…"
+                        toolScope.launch {
+                            val (arr, msg) = withContext(Dispatchers.IO) {
+                                try {
+                                    val a = continuumRemovedMean(context, path, sensor)
+                                    if (a == null) Pair(null, "Continuum removal needs a raster with >= 3 bands.")
+                                    else Pair(a, "Continuum-removed scene mean · ${sensor.label}")
+                                } catch (t: Throwable) {
+                                    Pair(null, "Continuum removal failed: ${t.message ?: t.javaClass.simpleName}")
+                                }
+                            }
+                            continuum = arr
+                            continuumMsg = msg
+                        }
+                    }
+                },
+                enabled = rasterLoaded,
+                color = if (rasterLoaded) Ink3 else Ink2,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                Text(
+                    "Continuum removal",
+                    color = if (rasterLoaded) Amber else SandDim,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 11.dp, horizontal = 4.dp)
+                )
+            }
+        }
+        if (continuumMsg.isNotEmpty()) {
+            Spacer(Modifier.height(8.dp))
+            Surface(color = Ink3, shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+                    Text(continuumMsg, color = SandDim, fontSize = 11.sp)
+                    val arr = continuum
+                    if (arr != null && arr.size >= 2) {
+                        Spacer(Modifier.height(6.dp))
+                        ContinuumChart(sensor, arr)
+                    }
+                }
+            }
+        }
 
         Text(
             "EXPORT",
@@ -1005,6 +1126,49 @@ private fun ToolsSheet(
             lineHeight = 16.sp
         )
     }
+}
+
+@Composable
+private fun ContinuumChart(sensor: SensorPreset, values: FloatArray) {
+    val wl = sensor.wavelengths.take(values.size)
+    if (wl.size < 2) return
+    Canvas(
+        Modifier
+            .fillMaxWidth()
+            .height(110.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(Ink)
+    ) {
+        val w = size.width
+        val h = size.height
+        val pad = 10.dp.toPx()
+        val wMin = wl.first()
+        val wMax = wl.last()
+        val span = (wMax - wMin).coerceAtLeast(0.001f)
+        val yMin = 0f
+        val yMax = 1.05f
+        // continuum reference line at 1.0
+        val yOne = h - pad - (1.0f - yMin) / (yMax - yMin) * (h - 2 * pad)
+        drawLine(Line.copy(alpha = 0.7f), Offset(pad, yOne), Offset(w - pad, yOne), 1.dp.toPx())
+        val path = Path()
+        values.forEachIndexed { i, v ->
+            val x = pad + (wl[i] - wMin) / span * (w - 2 * pad)
+            val y = h - pad - ((v - yMin) / (yMax - yMin)).coerceIn(0f, 1f) * (h - 2 * pad)
+            if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+        }
+        drawPath(path, Amber, style = Stroke(2.dp.toPx(), cap = StrokeCap.Round))
+        values.forEachIndexed { i, v ->
+            val x = pad + (wl[i] - wMin) / span * (w - 2 * pad)
+            val y = h - pad - ((v - yMin) / (yMax - yMin)).coerceIn(0f, 1f) * (h - 2 * pad)
+            drawCircle(Sand, 2.5.dp.toPx(), Offset(x, y))
+        }
+    }
+    Spacer(Modifier.height(4.dp))
+    Text(
+        "Bands: " + wl.joinToString(" · ") { String.format(Locale.US, "%.2f", it) } + " µm (dips = absorption features)",
+        color = SandDim,
+        fontSize = 10.sp
+    )
 }
 
 @Composable

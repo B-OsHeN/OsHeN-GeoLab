@@ -42,4 +42,7 @@ object GdalBridge {
 
     /** PCA (Rust core) on npix x nbands row-major data; returns JSON eigenvalues/loadings/scores. */
     external fun pcaRun(data: FloatArray, npix: Int, nbands: Int, ncomp: Int): String
+
+    /** PCA composite preview (PC1->R, PC2->G, PC3->B) written as PNG; returns corners/bounds/variance JSON. */
+    external fun pcaPreview(path: String, outPng: String): String
 }
