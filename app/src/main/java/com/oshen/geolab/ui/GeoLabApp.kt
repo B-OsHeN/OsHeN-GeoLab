@@ -70,6 +70,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import org.maplibre.android.style.layers.PropertyFactory.visibility
 import org.maplibre.android.style.sources.GeoJsonSource
+import com.oshen.geolab.export.DxfExporter
 import com.oshen.geolab.nativebridge.GdalBridge
 import com.oshen.geolab.spectral.SensorPreset
 import com.oshen.geolab.spectral.continuumRemovedMean
@@ -104,6 +105,7 @@ import org.maplibre.android.style.layers.PropertyFactory.lineWidth
 import org.maplibre.android.style.layers.PropertyFactory.rasterOpacity
 import org.maplibre.android.style.layers.RasterLayer
 import org.maplibre.android.style.sources.ImageSource
+import org.maplibre.android.style.sources.RasterSource
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -127,7 +129,8 @@ private data class LayerEntry(
     val sub: String,
     val color: Color,
     val layerIds: List<String>,
-    val visible: Boolean = true
+    val visible: Boolean = true,
+    val geojson: String? = null
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -158,6 +161,7 @@ fun GeoLabApp() {
     val measurePts = remember { mutableStateListOf<Pair<Double, Double>>() }
     var camLon by remember { mutableStateOf(0.0) }
     val locManager = remember { context.getSystemService(Context.LOCATION_SERVICE) as LocationManager }
+    val mbtiles = remember { MbtilesServer() }
     var afterGrant by remember { mutableStateOf<(() -> Unit)?>(null) }
     val trackListener = remember {
         object : LocationListener {
@@ -248,9 +252,36 @@ fun GeoLabApp() {
             }
         }
     }
+    val exportDxf: () -> Unit = {
+        val vecLayers = layers.mapNotNull { e -> e.geojson?.let { e.name to it } }
+        if (vecLayers.isEmpty() && waypoints.isEmpty() && track.isEmpty() && measurePts.isEmpty()) {
+            openedFile = "Nothing to export yet — open a vector layer or capture field data first"
+        } else {
+            scope.launch {
+                openedFile = withContext(Dispatchers.IO) {
+                    try {
+                        val content = DxfExporter.build(
+                            geoJsonLayers = vecLayers,
+                            waypoints = waypoints.map { Triple(it.name, it.lat, it.lon) },
+                            track = track.toList(),
+                            measure = measurePts.toList()
+                        )
+                        val dir = File(context.cacheDir, "exports").apply { mkdirs() }
+                        val f = File(dir, "geolab_export.dxf")
+                        f.writeText(content)
+                        publishToDownloads(context, f, "geolab_export.dxf", "application/dxf")
+                        "Saved DXF → geolab_export.dxf (${vecLayers.size} vector layer${if (vecLayers.size == 1) "" else "s"}, ${waypoints.size} waypoints, ${track.size} track pts) in Download/OsHeN-GeoLab"
+                    } catch (t: Throwable) {
+                        "DXF export failed: ${t.message ?: t.javaClass.simpleName}"
+                    }
+                }
+            }
+        }
+    }
     DisposableEffect(Unit) {
         onDispose {
             if (tracking) try { locManager.removeUpdates(trackListener) } catch (_: Exception) {}
+            mbtiles.stop()
         }
     }
 
@@ -329,6 +360,21 @@ fun GeoLabApp() {
                 context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
             } catch (_: Exception) {
             }
+            val picked = displayName(context, uri)
+            if (picked.lowercase().endsWith(".mbtiles")) {
+                openedFile = "Opening offline basemap…"
+                scope.launch {
+                    val ok = withContext(Dispatchers.IO) { mbtiles.start(context, uri) }
+                    if (ok) {
+                        val map = mapRef.value
+                        if (map != null) addBasemapLayer(map, mbtiles.port)
+                        openedFile = "Offline basemap · ${mbtiles.info}"
+                    } else {
+                        openedFile = "MBTiles failed: ${mbtiles.info}"
+                    }
+                }
+                return@rememberLauncherForActivityResult
+            }
             openedFile = "Reading…"
             scope.launch {
                 val result = withContext(Dispatchers.IO) { inspectFile(context, uri) }
@@ -360,7 +406,8 @@ fun GeoLabApp() {
                             kind = "Vector",
                             sub = "GDAL · ${result.vectorSub}",
                             color = Amber,
-                            layerIds = listOf("${id}_line", "${id}_pt")
+                            layerIds = listOf("${id}_line", "${id}_pt"),
+                            geojson = result.vectorJson
                         )
                     )
                     if (map != null) addVectorOverlay(map, id, result.vectorJson)
@@ -484,7 +531,8 @@ fun GeoLabApp() {
                     },
                     onMeasureClear = clearField,
                     onExportWaypoints = exportWaypoints,
-                    onExportTrack = exportTrack
+                    onExportTrack = exportTrack,
+                    onExportDxf = exportDxf
                 )
                 Tab.AI -> AiSheet()
             }
@@ -708,6 +756,20 @@ private fun fmt(v: Double): String {
         a >= 1 -> String.format(Locale.US, "%.3f", v)
         a >= 0.001 -> String.format(Locale.US, "%.4f", v)
         else -> String.format(Locale.US, "%.2e", v)
+    }
+}
+
+private fun addBasemapLayer(map: MapLibreMap, port: Int) {
+    val style = map.style ?: return
+    try {
+        style.getLayer("basemap_layer")?.let { style.removeLayer(it) }
+        style.getSource("basemap_src")?.let { style.removeSource(it) }
+        val url = "http://127.0.0.1:$port/t/{z}/{x}/{y}"
+        style.addSource(RasterSource("basemap_src", url, 256))
+        val layer = RasterLayer("basemap_layer", "basemap_src")
+        val below = style.layers.firstOrNull { it.id != "basemap_layer" }?.id
+        if (below != null) style.addLayerBelow(layer, below) else style.addLayer(layer)
+    } catch (_: Exception) {
     }
 }
 
@@ -1059,7 +1121,8 @@ private fun ToolsSheet(
     onMeasureToggle: () -> Unit,
     onMeasureClear: () -> Unit,
     onExportWaypoints: () -> Unit,
-    onExportTrack: () -> Unit
+    onExportTrack: () -> Unit,
+    onExportDxf: () -> Unit
 ) {
     var custom by remember { mutableStateOf("") }
     val toolScope = rememberCoroutineScope()
@@ -1094,6 +1157,7 @@ private fun ToolsSheet(
                 FieldButton("Export waypoints CSV", "Download/OsHeN-GeoLab", SandDim, onExportWaypoints, Modifier.weight(1f))
                 FieldButton("Export track CSV", "Download/OsHeN-GeoLab", SandDim, onExportTrack, Modifier.weight(1f))
             }
+            FieldButton("Export DXF (vectors + field data)", "AutoCAD R12 · WGS84 degrees · Download/OsHeN-GeoLab", SandDim, onExportDxf, Modifier.fillMaxWidth())
         }
         Spacer(Modifier.height(6.dp))
 
