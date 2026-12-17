@@ -800,7 +800,7 @@ private fun saveMapReport(
         val pageW = 595
         val pageH = 842
         val doc = PdfDocument()
-        val page = doc.startPage(PdfDocument.PageInfo.Builder(pageW, pageH, 1).build())
+        val page = doc.startPage(PdfDocument.PageInfo.Builder(pageW, pageH, 1).create())
         val canvas: AndroidCanvas = page.canvas
         canvas.drawColor(AndroidColor.WHITE)
         val dark = Paint().apply { color = AndroidColor.rgb(18, 23, 29) }
