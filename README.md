@@ -4,11 +4,11 @@ Native Android GIS + remote-sensing app: QGIS-class viewer and raster analysis,
 ENVI-style spectral tools, field/work tools and an on-device AI agent.
 Own branding, English UI, fully offline.
 
-**Status:** M0 — project shell, theme, icon, CI.
+**Status:** M1 — MapLibre map, offline demo style, identify, SAF file picker, layers panel.
 
 ## Stack
 - Kotlin + Jetpack Compose + Material 3 (dark obsidian/amber theme)
-- MapLibre Compose (M1)
+- MapLibre Native Android 11.11.0 (offline style JSON, AndroidView)
 - GDAL 3.13 + PROJ + GEOS + SpatiaLite (M1)
 - Rust core via cargo-ndk + UniFFI (M3)
 - USGS Spectral Library v7 + ECOSTRESS (M3)

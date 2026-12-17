@@ -1,5 +1,11 @@
 package com.oshen.geolab.ui
 
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.provider.OpenableColumns
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -35,6 +41,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -47,12 +54,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.oshen.geolab.ui.theme.Amber
-import com.oshen.geolab.ui.theme.AmberDeep
 import com.oshen.geolab.ui.theme.Clay
 import com.oshen.geolab.ui.theme.Ink
 import com.oshen.geolab.ui.theme.Ink2
@@ -61,6 +68,9 @@ import com.oshen.geolab.ui.theme.Line
 import com.oshen.geolab.ui.theme.Moss
 import com.oshen.geolab.ui.theme.Sand
 import com.oshen.geolab.ui.theme.SandDim
+import org.maplibre.android.maps.MapLibreMap
+import org.maplibre.android.style.layers.PropertyFactory.visibility
+import java.util.Locale
 
 enum class Tab(val label: String) {
     Layers("Layers"),
@@ -71,13 +81,43 @@ enum class Tab(val label: String) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun GeoLabApp() {
+    val context = LocalContext.current
     var tab by remember { mutableStateOf(Tab.Layers) }
     var sheetOpen by remember { mutableStateOf(false) }
+
+    val styleJson = remember { readAsset(context, "demo_style.json") }
+    val mapRef = remember { mutableStateOf<MapLibreMap?>(null) }
+
+    var showPermit by remember { mutableStateOf(true) }
+    var showVeins by remember { mutableStateOf(true) }
+    var showClusters by remember { mutableStateOf(true) }
+    var status by remember { mutableStateOf("30.7030° N · 5.1930° W · zoom 11.5") }
+    var openedFile by remember { mutableStateOf<String?>(null) }
+
+    val openLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            try {
+                context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            } catch (_: Exception) {
+            }
+            openedFile = describeUri(context, uri)
+        }
+    }
+
+    LaunchedEffect(showPermit, showVeins, showClusters, mapRef.value) {
+        val style = mapRef.value?.style ?: return@LaunchedEffect
+        style.getLayer("permit_fill")?.setProperties(visibility(if (showPermit) "visible" else "none"))
+        style.getLayer("permit_line")?.setProperties(visibility(if (showPermit) "visible" else "none"))
+        style.getLayer("veins_line")?.setProperties(visibility(if (showVeins) "visible" else "none"))
+        style.getLayer("clusters_circle")?.setProperties(visibility(if (showClusters) "visible" else "none"))
+    }
 
     Scaffold(
         containerColor = Ink,
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
-        topBar = { TopBar() },
+        topBar = {
+            TopBar(onOpen = { openLauncher.launch(arrayOf("*/*")) })
+        },
         bottomBar = {
             BottomBar(selected = tab) {
                 tab = it
@@ -86,8 +126,18 @@ fun GeoLabApp() {
         }
     ) { padding ->
         Box(Modifier.fillMaxSize().padding(padding)) {
-            MapCanvas(Modifier.fillMaxSize())
-            StatusChip(Modifier.align(Alignment.TopStart).padding(12.dp))
+            GeoMap(
+                styleJson = styleJson,
+                modifier = Modifier.fillMaxSize(),
+                onReady = { map -> mapRef.value = map },
+                onTap = { lat, lon, feature ->
+                    val ns = if (lat >= 0) "N" else "S"
+                    val ew = if (lon >= 0) "E" else "W"
+                    val base = String.format(Locale.US, "%.4f° %s · %.4f° %s", kotlin.math.abs(lat), ns, kotlin.math.abs(lon), ew)
+                    status = if (feature != null) "$base · $feature" else base
+                }
+            )
+            StatusChip(status, Modifier.align(Alignment.TopStart).padding(12.dp))
             ScaleBar(Modifier.align(Alignment.BottomStart).padding(16.dp))
         }
     }
@@ -100,7 +150,16 @@ fun GeoLabApp() {
             dragHandle = { BottomSheetDefaults.DragHandle(color = Line) }
         ) {
             when (tab) {
-                Tab.Layers -> LayersSheet()
+                Tab.Layers -> LayersSheet(
+                    showPermit = showPermit,
+                    showVeins = showVeins,
+                    showClusters = showClusters,
+                    onPermit = { showPermit = it },
+                    onVeins = { showVeins = it },
+                    onClusters = { showClusters = it },
+                    openedFile = openedFile,
+                    onOpen = { openLauncher.launch(arrayOf("*/*")) }
+                )
                 Tab.Tools -> ToolsSheet()
                 Tab.AI -> AiSheet()
             }
@@ -108,8 +167,28 @@ fun GeoLabApp() {
     }
 }
 
+private fun readAsset(context: Context, name: String): String =
+    context.assets.open(name).bufferedReader().use { it.readText() }
+
+private fun describeUri(context: Context, uri: Uri): String {
+    var name = uri.lastPathSegment ?: "file"
+    var size = -1L
+    try {
+        context.contentResolver.query(uri, null, null, null, null)?.use { c ->
+            if (c.moveToFirst()) {
+                val nameIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (nameIdx >= 0) name = c.getString(nameIdx) ?: name
+                val sizeIdx = c.getColumnIndex(OpenableColumns.SIZE)
+                if (sizeIdx >= 0 && !c.isNull(sizeIdx)) size = c.getLong(sizeIdx)
+            }
+        }
+    } catch (_: Exception) {
+    }
+    return if (size >= 0) "$name · ${size / 1024} KB" else name
+}
+
 @Composable
-private fun TopBar() {
+private fun TopBar(onOpen: () -> Unit) {
     Surface(color = Ink, contentColor = Sand) {
         Row(
             modifier = Modifier
@@ -135,10 +214,24 @@ private fun TopBar() {
                 Text("OsHeN GeoLab", color = Sand, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
                 Text("Geology · Remote sensing · Offline", color = SandDim, fontSize = 11.sp)
             }
+            Surface(
+                onClick = onOpen,
+                color = Ink3,
+                shape = RoundedCornerShape(50)
+            ) {
+                Text(
+                    "Open",
+                    color = Amber,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                )
+            }
+            Spacer(Modifier.width(8.dp))
             Surface(color = Ink3, shape = RoundedCornerShape(50)) {
                 Text(
-                    "M0",
-                    color = Amber,
+                    "M1",
+                    color = SandDim,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold,
                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
@@ -216,10 +309,10 @@ private fun Glyph(tab: Tab, active: Boolean) {
 }
 
 @Composable
-private fun StatusChip(modifier: Modifier = Modifier) {
+private fun StatusChip(text: String, modifier: Modifier = Modifier) {
     Surface(modifier = modifier, color = Ink.copy(alpha = 0.85f), shape = RoundedCornerShape(50)) {
         Text(
-            "30.71° N · 5.20° W · 1 112 m · WGS 84",
+            text,
             color = Sand,
             fontSize = 11.sp,
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
@@ -232,7 +325,7 @@ private fun ScaleBar(modifier: Modifier = Modifier) {
     Column(modifier) {
         Box(Modifier.width(86.dp).height(2.dp).background(Sand))
         Spacer(Modifier.height(3.dp))
-        Text("500 m", color = Sand, fontSize = 11.sp)
+        Text("~5 km", color = Sand, fontSize = 11.sp)
     }
 }
 
@@ -258,18 +351,42 @@ private fun SheetScaffold(
 }
 
 @Composable
-private fun LayersSheet() {
-    SheetScaffold(title = "Layers", subtitle = "Demo layers · real file loading arrives in M1") {
-        LayerRow("Sentinel-2 · true colour", "10 m · 10 Dec 2026", Amber)
-        LayerRow("ASTER SWIR · Al-OH ratio", "B05/B06 · 20 m grid", Clay)
-        LayerRow("Permit boundary", "GeoPackage · 52.8 km²", Sand)
-        LayerRow("Veins & trenches", "GeoPackage · 33 segments", Moss)
+private fun LayersSheet(
+    showPermit: Boolean,
+    showVeins: Boolean,
+    showClusters: Boolean,
+    onPermit: (Boolean) -> Unit,
+    onVeins: (Boolean) -> Unit,
+    onClusters: (Boolean) -> Unit,
+    openedFile: String?,
+    onOpen: () -> Unit
+) {
+    SheetScaffold(title = "Layers", subtitle = "MapLibre map · offline demo data · GDAL file reading arrives next") {
+        Surface(
+            onClick = onOpen,
+            color = Ink3,
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+                Text("Open file…", color = Amber, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                Text(
+                    openedFile ?: "GeoTIFF, GeoPackage, KML, GeoJSON (SAF picker)",
+                    color = SandDim,
+                    fontSize = 12.sp
+                )
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        LayerRow("Permit boundary", "GeoJSON · demo · 52.8 km²", Sand, showPermit, onPermit)
+        LayerRow("Veins & trenches", "GeoJSON · demo · 3 lines", Amber, showVeins, onVeins)
+        LayerRow("K2 / K3 / T04", "GeoJSON · demo points", Clay, showClusters, onClusters)
+        LayerRow("Sentinel-2 · true colour", "10 m · 10 Dec 2026", Moss, false, {})
     }
 }
 
 @Composable
-private fun LayerRow(name: String, sub: String, color: Color) {
-    var on by remember { mutableStateOf(true) }
+private fun LayerRow(name: String, sub: String, color: Color, on: Boolean, onChange: (Boolean) -> Unit) {
     Row(
         modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically
@@ -282,7 +399,7 @@ private fun LayerRow(name: String, sub: String, color: Color) {
         }
         Switch(
             checked = on,
-            onCheckedChange = { on = it },
+            onCheckedChange = onChange,
             colors = SwitchDefaults.colors(checkedThumbColor = Ink, checkedTrackColor = Amber)
         )
     }
