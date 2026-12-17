@@ -1,6 +1,11 @@
 package com.oshen.geolab.ui
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
+import android.location.Location
+import android.location.LocationListener
+import android.location.LocationManager
 import android.content.Intent
 import android.graphics.BitmapFactory
 import android.net.Uri
@@ -42,6 +47,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -61,6 +67,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import org.maplibre.android.style.layers.PropertyFactory.visibility
+import org.maplibre.android.style.sources.GeoJsonSource
 import com.oshen.geolab.nativebridge.GdalBridge
 import com.oshen.geolab.spectral.SensorPreset
 import com.oshen.geolab.spectral.continuumRemovedMean
@@ -93,11 +102,11 @@ import org.maplibre.android.style.layers.PropertyFactory.circleStrokeWidth
 import org.maplibre.android.style.layers.PropertyFactory.lineColor
 import org.maplibre.android.style.layers.PropertyFactory.lineWidth
 import org.maplibre.android.style.layers.PropertyFactory.rasterOpacity
-import org.maplibre.android.style.layers.PropertyFactory.visibility
 import org.maplibre.android.style.layers.RasterLayer
-import org.maplibre.android.style.sources.GeoJsonSource
 import org.maplibre.android.style.sources.ImageSource
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.cos
@@ -108,6 +117,8 @@ enum class Tab(val label: String) {
     Tools("Tools"),
     AI("AI")
 }
+
+private data class Waypoint(val id: Int, val name: String, val lat: Double, val lon: Double, val time: String)
 
 private data class LayerEntry(
     val id: String,
@@ -136,6 +147,111 @@ fun GeoLabApp() {
 
     val layers = remember { mutableStateListOf<LayerEntry>() }
     var nextLayerId by remember { mutableStateOf(1) }
+
+    // M4 field tools: waypoints, GPS track, distance/area measurement
+    val waypoints = remember { mutableStateListOf<Waypoint>() }
+    var wpCounter by remember { mutableStateOf(1) }
+    val track = remember { mutableStateListOf<Pair<Double, Double>>() }
+    var tracking by remember { mutableStateOf(false) }
+    var measuring by remember { mutableStateOf(false) }
+    val measurePts = remember { mutableStateListOf<Pair<Double, Double>>() }
+    var camLon by remember { mutableStateOf(0.0) }
+    val locManager = remember { context.getSystemService(Context.LOCATION_SERVICE) as LocationManager }
+    var afterGrant by remember { mutableStateOf<(() -> Unit)?>(null) }
+    val trackListener = remember {
+        object : LocationListener {
+            override fun onLocationChanged(location: Location) {
+                track.add(location.latitude to location.longitude)
+                mapRef.value?.let { pushFieldOverlays(it, waypoints, track, measurePts) }
+                openedFile = "GPS track · ${track.size} points"
+            }
+            override fun onStatusChanged(provider: String?, status: Int, extras: android.os.Bundle?) {}
+            override fun onProviderEnabled(provider: String) {}
+            override fun onProviderDisabled(provider: String) {}
+        }
+    }
+    val permLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        val action = afterGrant
+        afterGrant = null
+        if (granted) action?.invoke() else openedFile = "Location permission denied — use the map or allow Location in app settings"
+    }
+    fun withLocation(onOk: () -> Unit) {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED) {
+            onOk()
+        } else {
+            afterGrant = onOk
+            permLauncher.launch(Manifest.permission.ACCESS_FINE_LOCATION)
+        }
+    }
+    fun syncField() {
+        mapRef.value?.let { pushFieldOverlays(it, waypoints, track, measurePts) }
+    }
+    val captureWaypoint: () -> Unit = {
+        withLocation {
+            val loc = lastKnownLocation(locManager)
+            val lat = loc?.first ?: camLat
+            val lon = loc?.second ?: camLon
+            val name = String.format(Locale.US, "WP%02d", wpCounter)
+            val time = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
+            waypoints.add(Waypoint(wpCounter, name, lat, lon, time))
+            wpCounter++
+            syncField()
+            openedFile = String.format(Locale.US, "%s · %.5f°, %.5f°%s", name, lat, lon, if (loc == null) " (map centre — no GPS fix yet)" else "")
+        }
+    }
+    val toggleTrack: () -> Unit = {
+        if (tracking) {
+            try { locManager.removeUpdates(trackListener) } catch (_: Exception) {}
+            tracking = false
+            openedFile = "GPS track stopped · ${track.size} points"
+        } else {
+            withLocation {
+                try {
+                    track.clear()
+                    lastKnownLocation(locManager)?.let { track.add(it) }
+                    locManager.requestLocationUpdates(LocationManager.GPS_PROVIDER, 3000L, 2f, trackListener)
+                    tracking = true
+                    syncField()
+                    openedFile = "GPS track recording · waiting for fixes…"
+                } catch (t: Throwable) {
+                    track.add(camLat to camLon)
+                    syncField()
+                    openedFile = "Track point added at map centre (${track.size} points) — GPS unavailable: ${t.message ?: t.javaClass.simpleName}"
+                }
+            }
+        }
+    }
+    val clearField: () -> Unit = {
+        measurePts.clear()
+        measuring = false
+        syncField()
+        openedFile = "Measurement cleared"
+    }
+    val exportWaypoints: () -> Unit = {
+        if (waypoints.isEmpty()) openedFile = "No waypoints yet — capture one first"
+        else scope.launch {
+            openedFile = withContext(Dispatchers.IO) {
+                val sb = StringBuilder("name,latitude,longitude,time_utc_ish\n")
+                waypoints.forEach { sb.append("${it.name},${it.lat},${it.lon},${it.time}\n") }
+                writeCsvToDownloads(context, "geolab_waypoints.csv", sb.toString())
+            }
+        }
+    }
+    val exportTrack: () -> Unit = {
+        if (track.isEmpty()) openedFile = "No track points yet — record a track first"
+        else scope.launch {
+            openedFile = withContext(Dispatchers.IO) {
+                val sb = StringBuilder("seq,latitude,longitude\n")
+                track.forEachIndexed { i, p -> sb.append("${i + 1},${p.first},${p.second}\n") }
+                writeCsvToDownloads(context, "geolab_track.csv", sb.toString())
+            }
+        }
+    }
+    DisposableEffect(Unit) {
+        onDispose {
+            if (tracking) try { locManager.removeUpdates(trackListener) } catch (_: Exception) {}
+        }
+    }
 
     val scope = rememberCoroutineScope()
     var activeRasterPath by remember { mutableStateOf<String?>(null) }
@@ -297,18 +413,34 @@ fun GeoLabApp() {
             GeoMap(
                 styleJson = styleJson,
                 modifier = Modifier.fillMaxSize(),
-                onReady = { map -> mapRef.value = map },
-                onCamera = { lat, _, zoom ->
+                onReady = { map ->
+                    mapRef.value = map
+                    ensureFieldLayers(map)
+                    pushFieldOverlays(map, waypoints, track, measurePts)
+                },
+                onCamera = { lat, lon, zoom ->
                     camLat = lat
+                    camLon = lon
                     camZoom = zoom
                 },
                 onTap = { lat, lon ->
-                    val ns = if (lat >= 0) "N" else "S"
-                    val ew = if (lon >= 0) "E" else "W"
-                    status = String.format(
-                        Locale.US, "%.4f° %s · %.4f° %s · zoom %.1f",
-                        abs(lat), ns, abs(lon), ew, camZoom
-                    )
+                    if (measuring) {
+                        measurePts.add(lat to lon)
+                        syncField()
+                        val dist = measureDistance(measurePts)
+                        val area = measureArea(measurePts)
+                        status = if (measurePts.size >= 3)
+                            String.format(Locale.US, "Measure · %.2f km line · %.3f km² area · %d pts", dist / 1000.0, area / 1e6, measurePts.size)
+                        else
+                            String.format(Locale.US, "Measure · %.2f km · %d pts (tap more map points)", dist / 1000.0, measurePts.size)
+                    } else {
+                        val ns = if (lat >= 0) "N" else "S"
+                        val ew = if (lon >= 0) "E" else "W"
+                        status = String.format(
+                            Locale.US, "%.4f° %s · %.4f° %s · zoom %.1f",
+                            abs(lat), ns, abs(lon), ew, camZoom
+                        )
+                    }
                 }
             )
             StatusChip(status, Modifier.align(Alignment.TopStart).padding(12.dp))
@@ -331,7 +463,29 @@ fun GeoLabApp() {
                     onToggle = toggleLayer,
                     onRemove = removeLayer
                 )
-                Tab.Tools -> ToolsSheet(rasterLoaded = activeRasterPath != null, rasterPath = activeRasterPath, onAnalyze = analyze, onPca = runPca, exportTitle = lastTitle, onExport = exportTif)
+                Tab.Tools -> ToolsSheet(
+                    rasterLoaded = activeRasterPath != null,
+                    rasterPath = activeRasterPath,
+                    onAnalyze = analyze,
+                    onPca = runPca,
+                    exportTitle = lastTitle,
+                    onExport = exportTif,
+                    wpCount = waypoints.size,
+                    trackCount = track.size,
+                    tracking = tracking,
+                    measuring = measuring,
+                    measureCount = measurePts.size,
+                    onWaypoint = captureWaypoint,
+                    onTrack = toggleTrack,
+                    onMeasureToggle = {
+                        measuring = !measuring
+                        if (!measuring) syncField()
+                        openedFile = if (measuring) "Measure mode ON — tap the map to add points" else "Measure mode OFF"
+                    },
+                    onMeasureClear = clearField,
+                    onExportWaypoints = exportWaypoints,
+                    onExportTrack = exportTrack
+                )
                 Tab.AI -> AiSheet()
             }
         }
@@ -522,12 +676,12 @@ private fun exportRasterFile(context: Context, path: String, name: String, title
     }
 }
 
-private fun publishToDownloads(context: Context, file: File, displayName: String): String {
+private fun publishToDownloads(context: Context, file: File, displayName: String, mime: String = "image/tiff"): String {
     return try {
         if (android.os.Build.VERSION.SDK_INT >= 29) {
             val values = android.content.ContentValues().apply {
                 put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, displayName)
-                put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "image/tiff")
+                put(android.provider.MediaStore.MediaColumns.MIME_TYPE, mime)
                 put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, "Download/OsHeN-GeoLab")
             }
             val resolver = context.contentResolver
@@ -894,7 +1048,18 @@ private fun ToolsSheet(
     onAnalyze: (String, String) -> Unit,
     onPca: () -> Unit,
     exportTitle: String,
-    onExport: () -> Unit
+    onExport: () -> Unit,
+    wpCount: Int,
+    trackCount: Int,
+    tracking: Boolean,
+    measuring: Boolean,
+    measureCount: Int,
+    onWaypoint: () -> Unit,
+    onTrack: () -> Unit,
+    onMeasureToggle: () -> Unit,
+    onMeasureClear: () -> Unit,
+    onExportWaypoints: () -> Unit,
+    onExportTrack: () -> Unit
 ) {
     var custom by remember { mutableStateOf("") }
     val toolScope = rememberCoroutineScope()
@@ -909,6 +1074,29 @@ private fun ToolsSheet(
         subtitle = if (rasterLoaded) "Running on the open raster · preview on map + full-res GeoTIFF export"
         else "Open a raster (GeoTIFF / COG) to run these tools"
     ) {
+        Text(
+            "FIELD TOOLS · works anywhere on Earth",
+            color = SandDim,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.padding(top = 4.dp, bottom = 6.dp)
+        )
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FieldButton("Waypoint (GPS)", "captured: $wpCount", Amber, onWaypoint, Modifier.weight(1f))
+                FieldButton(if (tracking) "Stop track" else "Record track", "points: $trackCount", if (tracking) Clay else Amber, onTrack, Modifier.weight(1f))
+            }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FieldButton(if (measuring) "Measure: ON" else "Measure", "points: $measureCount", if (measuring) Clay else Amber, onMeasureToggle, Modifier.weight(1f))
+                FieldButton("Clear measure", "distance & area", SandDim, onMeasureClear, Modifier.weight(1f))
+            }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FieldButton("Export waypoints CSV", "Download/OsHeN-GeoLab", SandDim, onExportWaypoints, Modifier.weight(1f))
+                FieldButton("Export track CSV", "Download/OsHeN-GeoLab", SandDim, onExportTrack, Modifier.weight(1f))
+            }
+        }
+        Spacer(Modifier.height(6.dp))
+
         ToolGroup(
             "Band ratio presets (ASTER 07XT band order)",
             if (rasterLoaded) listOf(
@@ -1242,5 +1430,167 @@ private fun AiSheet() {
             fontSize = 12.sp,
             lineHeight = 17.sp
         )
+    }
+}
+
+
+@Composable
+private fun FieldButton(title: String, sub: String, accent: Color, onClick: () -> Unit, modifier: Modifier = Modifier) {
+    Surface(onClick = onClick, color = Ink3, shape = RoundedCornerShape(12.dp), modifier = modifier) {
+        Column(Modifier.padding(horizontal = 10.dp, vertical = 9.dp)) {
+            Text(title, color = accent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+            Text(sub, color = SandDim, fontSize = 10.sp)
+        }
+    }
+}
+
+private fun lastKnownLocation(lm: LocationManager): Pair<Double, Double>? {
+    for (provider in listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)) {
+        try {
+            val l = lm.getLastKnownLocation(provider)
+            if (l != null) return l.latitude to l.longitude
+        } catch (_: SecurityException) {
+        } catch (_: Exception) {
+        }
+    }
+    return null
+}
+
+private fun haversineMeters(a: Pair<Double, Double>, b: Pair<Double, Double>): Double {
+    val r = 6371008.8
+    val lat1 = Math.toRadians(a.first)
+    val lat2 = Math.toRadians(b.first)
+    val dLat = lat2 - lat1
+    val dLon = Math.toRadians(b.second - a.second)
+    val h = kotlin.math.sin(dLat / 2) * kotlin.math.sin(dLat / 2) +
+        kotlin.math.cos(lat1) * kotlin.math.cos(lat2) * kotlin.math.sin(dLon / 2) * kotlin.math.sin(dLon / 2)
+    return 2 * r * kotlin.math.asin(kotlin.math.sqrt(h.coerceIn(0.0, 1.0)))
+}
+
+private fun measureDistance(pts: List<Pair<Double, Double>>): Double {
+    var d = 0.0
+    for (i in 1 until pts.size) d += haversineMeters(pts[i - 1], pts[i])
+    return d
+}
+
+private fun measureArea(pts: List<Pair<Double, Double>>): Double {
+    if (pts.size < 3) return 0.0
+    val lat0 = Math.toRadians(pts.map { it.first }.average())
+    val mPerDegLat = 111132.92
+    val mPerDegLon = 111412.84 * kotlin.math.cos(lat0)
+    var sum = 0.0
+    for (i in pts.indices) {
+        val a = pts[i]
+        val b = pts[(i + 1) % pts.size]
+        val ax = a.second * mPerDegLon
+        val ay = a.first * mPerDegLat
+        val bx = b.second * mPerDegLon
+        val by = b.first * mPerDegLat
+        sum += ax * by - bx * ay
+    }
+    return kotlin.math.abs(sum) / 2.0
+}
+
+private fun writeCsvToDownloads(context: Context, fileName: String, content: String): String {
+    return try {
+        val dir = File(context.cacheDir, "exports").apply { mkdirs() }
+        val f = File(dir, fileName)
+        f.writeText(content)
+        publishToDownloads(context, f, fileName, "text/csv")
+        "Saved CSV → $fileName (${content.lines().size - 1} rows) in Download/OsHeN-GeoLab"
+    } catch (t: Throwable) {
+        "CSV export failed: ${t.message ?: t.javaClass.simpleName}"
+    }
+}
+
+@Suppress("DEPRECATION")
+private fun ensureFieldLayers(map: MapLibreMap) {
+    val style = map.style ?: return
+    try {
+        if (style.getSource("field_wp") == null) {
+            style.addSource(GeoJsonSource("field_wp", "{\"type\":\"FeatureCollection\",\"features\":[]}"))
+            style.addLayer(
+                CircleLayer("field_wp_layer", "field_wp").withProperties(
+                    circleRadius(6f),
+                    circleColor("#F2E9DA"),
+                    circleStrokeColor("#E8A33D"),
+                    circleStrokeWidth(2f)
+                )
+            )
+        }
+        if (style.getSource("field_track") == null) {
+            style.addSource(GeoJsonSource("field_track", "{\"type\":\"FeatureCollection\",\"features\":[]}"))
+            style.addLayer(
+                LineLayer("field_track_layer", "field_track").withProperties(
+                    lineColor("#3FB8AF"),
+                    lineWidth(3f)
+                )
+            )
+        }
+        if (style.getSource("field_measure") == null) {
+            style.addSource(GeoJsonSource("field_measure", "{\"type\":\"FeatureCollection\",\"features\":[]}"))
+            style.addLayer(
+                LineLayer("field_measure_layer", "field_measure").withProperties(
+                    lineColor("#E8A33D"),
+                    lineWidth(2.5f)
+                )
+            )
+            style.addSource(GeoJsonSource("field_measure_pts", "{\"type\":\"FeatureCollection\",\"features\":[]}"))
+            style.addLayer(
+                CircleLayer("field_measure_pts_layer", "field_measure_pts").withProperties(
+                    circleRadius(4.5f),
+                    circleColor("#E8A33D"),
+                    circleStrokeColor("#12171D"),
+                    circleStrokeWidth(1.5f)
+                )
+            )
+        }
+    } catch (_: Exception) {
+    }
+}
+
+private fun pushFieldOverlays(
+    map: MapLibreMap,
+    waypoints: List<Waypoint>,
+    track: List<Pair<Double, Double>>,
+    measurePts: List<Pair<Double, Double>>
+) {
+    val style = map.style ?: return
+    try {
+        val wpFeatures = org.json.JSONArray()
+        waypoints.forEach { w ->
+            val f = JSONObject()
+            f.put("type", "Feature")
+            f.put("properties", JSONObject().put("name", w.name))
+            f.put("geometry", JSONObject().put("type", "Point").put("coordinates", org.json.JSONArray().put(w.lon).put(w.lat)))
+            wpFeatures.put(f)
+        }
+        style.getSourceAs<GeoJsonSource>("field_wp")?.setGeoJson(JSONObject().put("type", "FeatureCollection").put("features", wpFeatures).toString())
+
+        val trackFeatures = org.json.JSONArray()
+        if (track.size >= 2) {
+            val coords = org.json.JSONArray()
+            track.forEach { coords.put(org.json.JSONArray().put(it.second).put(it.first)) }
+            val f = JSONObject().put("type", "Feature").put("properties", JSONObject())
+                .put("geometry", JSONObject().put("type", "LineString").put("coordinates", coords))
+            trackFeatures.put(f)
+        }
+        style.getSourceAs<GeoJsonSource>("field_track")?.setGeoJson(JSONObject().put("type", "FeatureCollection").put("features", trackFeatures).toString())
+
+        val mFeatures = org.json.JSONArray()
+        val mPts = org.json.JSONArray()
+        if (measurePts.size >= 2) {
+            val coords = org.json.JSONArray()
+            measurePts.forEach { coords.put(org.json.JSONArray().put(it.second).put(it.first)) }
+            mFeatures.put(JSONObject().put("type", "Feature").put("properties", JSONObject())
+                .put("geometry", JSONObject().put("type", "LineString").put("coordinates", coords)))
+        }
+        measurePts.forEach { p ->
+            mPts.put(JSONObject().put("type", "Feature").put("properties", JSONObject())
+                .put("geometry", JSONObject().put("type", "Point").put("coordinates", org.json.JSONArray().put(p.second).put(p.first))))
+        }
+        style.getSourceAs<GeoJsonSource>("field_measure")?.setGeoJson(JSONObject().put("type", "FeatureCollection").put("features", mFeatures).toString())
+        style.getSourceAs<GeoJsonSource>("field_measure_pts")?.setGeoJson(JSONObject().put("type", "FeatureCollection").put("features", mPts).toString())
+    } catch (_: Exception) {
     }
 }
