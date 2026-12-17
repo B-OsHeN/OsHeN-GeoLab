@@ -12,8 +12,8 @@ android {
         applicationId = "com.oshen.geolab"
         minSdk = 26
         targetSdk = 34
-        versionCode = 2
-        versionName = "0.2.0-M1"
+        versionCode = 3
+        versionName = "0.3.0-M1b"
         ndk {
             abiFilters += "arm64-v8a"
         }

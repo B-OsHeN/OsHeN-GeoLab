@@ -45,6 +45,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -59,6 +60,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.oshen.geolab.nativebridge.GdalBridge
 import com.oshen.geolab.ui.theme.Amber
 import com.oshen.geolab.ui.theme.Clay
 import com.oshen.geolab.ui.theme.Ink
@@ -69,7 +71,11 @@ import com.oshen.geolab.ui.theme.Moss
 import com.oshen.geolab.ui.theme.Sand
 import com.oshen.geolab.ui.theme.SandDim
 import org.maplibre.android.maps.MapLibreMap
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.maplibre.android.style.layers.PropertyFactory.visibility
+import java.io.File
 import java.util.Locale
 
 enum class Tab(val label: String) {
@@ -94,13 +100,17 @@ fun GeoLabApp() {
     var status by remember { mutableStateOf("30.7030° N · 5.1930° W · zoom 11.5") }
     var openedFile by remember { mutableStateOf<String?>(null) }
 
+    val scope = rememberCoroutineScope()
     val openLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
             try {
                 context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
             } catch (_: Exception) {
             }
-            openedFile = describeUri(context, uri)
+            openedFile = "Reading…"
+            scope.launch {
+                openedFile = withContext(Dispatchers.IO) { inspectFile(context, uri) }
+            }
         }
     }
 
@@ -170,21 +180,34 @@ fun GeoLabApp() {
 private fun readAsset(context: Context, name: String): String =
     context.assets.open(name).bufferedReader().use { it.readText() }
 
-private fun describeUri(context: Context, uri: Uri): String {
+private fun displayName(context: Context, uri: Uri): String {
     var name = uri.lastPathSegment ?: "file"
-    var size = -1L
     try {
         context.contentResolver.query(uri, null, null, null, null)?.use { c ->
             if (c.moveToFirst()) {
                 val nameIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
                 if (nameIdx >= 0) name = c.getString(nameIdx) ?: name
-                val sizeIdx = c.getColumnIndex(OpenableColumns.SIZE)
-                if (sizeIdx >= 0 && !c.isNull(sizeIdx)) size = c.getLong(sizeIdx)
             }
         }
     } catch (_: Exception) {
     }
-    return if (size >= 0) "$name · ${size / 1024} KB" else name
+    return name
+}
+
+private fun inspectFile(context: Context, uri: Uri): String {
+    return try {
+        val name = displayName(context, uri)
+        val safe = name.replace(Regex("[^A-Za-z0-9._-]"), "_")
+        val tmp = File(context.cacheDir, "picked_$safe")
+        context.contentResolver.openInputStream(uri)?.use { input ->
+            tmp.outputStream().use { out -> input.copyTo(out) }
+        } ?: return "$name · cannot read"
+        val version = GdalBridge.gdalVersion()
+        val info = GdalBridge.fileInfo(tmp.absolutePath)
+        "$name · GDAL $version · $info"
+    } catch (t: Throwable) {
+        "Error: ${t.message ?: t.javaClass.simpleName}"
+    }
 }
 
 @Composable
@@ -230,7 +253,7 @@ private fun TopBar(onOpen: () -> Unit) {
             Spacer(Modifier.width(8.dp))
             Surface(color = Ink3, shape = RoundedCornerShape(50)) {
                 Text(
-                    "M1",
+                    "M1b",
                     color = SandDim,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -361,7 +384,7 @@ private fun LayersSheet(
     openedFile: String?,
     onOpen: () -> Unit
 ) {
-    SheetScaffold(title = "Layers", subtitle = "MapLibre map · offline demo data · GDAL file reading arrives next") {
+    SheetScaffold(title = "Layers", subtitle = "MapLibre map · offline demo data · GDAL 3.12 native reader") {
         Surface(
             onClick = onOpen,
             color = Ink3,
@@ -371,7 +394,7 @@ private fun LayersSheet(
             Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
                 Text("Open file…", color = Amber, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                 Text(
-                    openedFile ?: "GeoTIFF, GeoPackage, KML, GeoJSON (SAF picker)",
+                    openedFile ?: "GeoTIFF, COG, GeoPackage, KML, GeoJSON · GDAL reads and reports",
                     color = SandDim,
                     fontSize = 12.sp
                 )
