@@ -121,17 +121,37 @@ fun GeoLabApp() {
     val scope = rememberCoroutineScope()
     var activeRasterPath by remember { mutableStateOf<String?>(null) }
     var activeRasterName by remember { mutableStateOf("") }
+    var lastFormula by remember { mutableStateOf("B1") }
+    var lastTitle by remember { mutableStateOf("Band 1") }
 
     val analyze: (String, String) -> Unit = { formula, title ->
         val src = activeRasterPath
         if (src == null) {
             openedFile = "Open a raster first (Open) — analysis needs a raster layer"
         } else {
+            lastFormula = formula
+            lastTitle = title
             openedFile = "Computing $title…"
             scope.launch {
                 val res = withContext(Dispatchers.IO) { analyzeRaster(src, activeRasterName, title, formula) }
                 openedFile = res.label
                 mapRef.value?.let { map -> res.raster?.let { addRasterOverlay(map, it) } }
+            }
+        }
+    }
+
+    val exportTif: () -> Unit = {
+        val src = activeRasterPath
+        if (src == null) {
+            openedFile = "Open a raster first (Open) — export needs a raster layer"
+        } else {
+            val formula = lastFormula
+            val title = lastTitle
+            openedFile = "Exporting full-resolution GeoTIFF…"
+            scope.launch {
+                openedFile = withContext(Dispatchers.IO) {
+                    exportRasterFile(context, src, activeRasterName, title, formula)
+                }
             }
         }
     }
@@ -217,7 +237,7 @@ fun GeoLabApp() {
                     openedFile = openedFile,
                     onOpen = { openLauncher.launch(arrayOf("*/*")) }
                 )
-                Tab.Tools -> ToolsSheet(rasterLoaded = activeRasterPath != null, onAnalyze = analyze)
+                Tab.Tools -> ToolsSheet(rasterLoaded = activeRasterPath != null, onAnalyze = analyze, exportTitle = lastTitle, onExport = exportTif)
                 Tab.AI -> AiSheet()
             }
         }
@@ -348,6 +368,51 @@ private fun analyzeRaster(path: String, name: String, title: String, formula: St
     }
 }
 
+private fun exportRasterFile(context: Context, path: String, name: String, title: String, formula: String): String {
+    return try {
+        val dir = File(context.cacheDir, "exports").apply { mkdirs() }
+        val base = name.substringBeforeLast('.').replace(Regex("[^A-Za-z0-9._-]"), "_").ifEmpty { "raster" }
+        val tag = title.replace(Regex("[^A-Za-z0-9]+"), "_").trim('_').take(28).ifEmpty { "result" }
+        val outName = "${base}_${tag}.tif"
+        val f = File(dir, outName)
+        val rjson = GdalBridge.exportRaster(path, formula, f.absolutePath)
+        val r = JSONObject(rjson)
+        if (!r.optBoolean("ok")) return "$name · export failed: ${r.optString("error", "unknown")}"
+        val saved = publishToDownloads(context, f, outName)
+        val st = r.optJSONObject("stats")
+        val w = r.optInt("width")
+        val h = r.optInt("height")
+        "$name · $title · GeoTIFF ${w}x$h → $saved (min ${fmt(st?.optDouble("min") ?: 0.0)}, max ${fmt(st?.optDouble("max") ?: 0.0)})"
+    } catch (t: Throwable) {
+        "$name · export failed: ${t.message ?: t.javaClass.simpleName}"
+    }
+}
+
+private fun publishToDownloads(context: Context, file: File, displayName: String): String {
+    return try {
+        if (android.os.Build.VERSION.SDK_INT >= 29) {
+            val values = android.content.ContentValues().apply {
+                put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, displayName)
+                put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "image/tiff")
+                put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, "Download/OsHeN-GeoLab")
+            }
+            val resolver = context.contentResolver
+            val uri = resolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            if (uri != null) {
+                resolver.openOutputStream(uri)?.use { out -> file.inputStream().use { it.copyTo(out) } }
+                "Download/OsHeN-GeoLab/$displayName"
+            } else file.absolutePath
+        } else {
+            val dir = android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS)
+            val target = File(File(dir, "OsHeN-GeoLab").apply { mkdirs() }, displayName)
+            file.copyTo(target, overwrite = true)
+            target.absolutePath
+        }
+    } catch (t: Throwable) {
+        file.absolutePath
+    }
+}
+
 private fun fmt(v: Double): String {
     val a = kotlin.math.abs(v)
     return when {
@@ -461,7 +526,7 @@ private fun TopBar(onOpen: () -> Unit) {
             Spacer(Modifier.width(8.dp))
             Surface(color = Ink3, shape = RoundedCornerShape(50)) {
                 Text(
-                    "M2",
+                    "M3",
                     color = SandDim,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -592,7 +657,7 @@ private fun LayersSheet(
     openedFile: String?,
     onOpen: () -> Unit
 ) {
-    SheetScaffold(title = "Layers", subtitle = "MapLibre map · GDAL 3.12 native · raster analysis tools live") {
+    SheetScaffold(title = "Layers", subtitle = "MapLibre map · GDAL 3.12 native · band math + full-res GeoTIFF export") {
         Surface(
             onClick = onOpen,
             color = Ink3,
@@ -639,10 +704,16 @@ private fun LayerRow(name: String, sub: String, color: Color, on: Boolean, onCha
 private data class ToolItem(val label: String, val formula: String?, val title: String)
 
 @Composable
-private fun ToolsSheet(rasterLoaded: Boolean, onAnalyze: (String, String) -> Unit) {
+private fun ToolsSheet(
+    rasterLoaded: Boolean,
+    onAnalyze: (String, String) -> Unit,
+    exportTitle: String,
+    onExport: () -> Unit
+) {
+    var custom by remember { mutableStateOf("") }
     SheetScaffold(
         title = "Tools",
-        subtitle = if (rasterLoaded) "Running on the open raster · decimated preview analysis"
+        subtitle = if (rasterLoaded) "Running on the open raster · preview on map + full-res GeoTIFF export"
         else "Open a raster (GeoTIFF / COG) to run these tools"
     ) {
         ToolGroup(
@@ -665,12 +736,67 @@ private fun ToolsSheet(rasterLoaded: Boolean, onAnalyze: (String, String) -> Uni
             ) else emptyList(),
             onAnalyze
         )
+
         Text(
-            "Custom band math: B1…Bn with + - * / ^ sqrt abs log exp (e.g. (B1-B2)/(B1+B2)) arrives with the expression box next.",
+            "CUSTOM BAND MATH",
             color = SandDim,
             fontSize = 11.sp,
-            lineHeight = 16.sp,
-            modifier = Modifier.padding(top = 10.dp)
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.padding(top = 12.dp, bottom = 6.dp)
+        )
+        OutlinedTextField(
+            value = custom,
+            onValueChange = { custom = it },
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(14.dp),
+            singleLine = true,
+            placeholder = { Text("e.g. (B5-B6)/(B5+B6) · sqrt(B4^2+B5^2) · B5/B6", color = SandDim, fontSize = 12.sp) },
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedBorderColor = Amber,
+                unfocusedBorderColor = Line,
+                focusedTextColor = Sand,
+                unfocusedTextColor = Sand,
+                cursorColor = Amber
+            )
+        )
+        Spacer(Modifier.height(8.dp))
+        Button(
+            onClick = {
+                val expr = custom.trim()
+                if (expr.isNotEmpty()) onAnalyze(expr, "Custom: ${expr.take(24)}")
+            },
+            enabled = rasterLoaded && custom.isNotBlank(),
+            shape = RoundedCornerShape(14.dp),
+            colors = ButtonDefaults.buttonColors(containerColor = Amber, contentColor = Ink)
+        ) {
+            Text("Run custom formula", fontWeight = FontWeight.SemiBold)
+        }
+
+        Text(
+            "EXPORT",
+            color = SandDim,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.padding(top = 14.dp, bottom = 6.dp)
+        )
+        Surface(
+            onClick = onExport,
+            enabled = rasterLoaded,
+            color = if (rasterLoaded) Ink3 else Ink2,
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+                Text("Export $exportTitle → GeoTIFF", color = if (rasterLoaded) Amber else SandDim, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                Text("Full resolution · Float32 · LZW · same CRS & georeference · saved to Download/OsHeN-GeoLab", color = SandDim, fontSize = 11.sp)
+            }
+        }
+        Spacer(Modifier.height(6.dp))
+        Text(
+            "Open keys 1–7 are the source raster's bands (ASTER 07XT: B1 0.56 µm VNIR … B7 2.26 µm SWIR, order per file header).",
+            color = SandDim,
+            fontSize = 11.sp,
+            lineHeight = 16.sp
         )
     }
 }

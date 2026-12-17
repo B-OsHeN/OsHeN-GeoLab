@@ -24,4 +24,10 @@ object GdalBridge {
      * {"ok":true,"corners":[...],"bounds":[...],"stats":{"min","max","mean","std","p2","p98","valid"}}.
      */
     external fun analyzeRaster(path: String, formula: String, outPng: String): String
+
+    /**
+     * M3 full-resolution export to a GeoTIFF (Float32, LZW, tiled, same CRS/geotransform,
+     * nodata -9999). Returns {"ok":true,"path","width","height","valid","stats":{min,max,mean}}.
+     */
+    external fun exportRaster(path: String, formula: String, outTif: String): String
 }

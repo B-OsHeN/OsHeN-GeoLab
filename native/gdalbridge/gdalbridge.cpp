@@ -912,3 +912,222 @@ Java_com_oshen_geolab_nativebridge_GdalBridge_analyzeRaster(JNIEnv *env, jobject
     outj += ",\"valid\":" + std::to_string((long long) sample.size()) + "}}";
     return env->NewStringUTF(outj.c_str());
 }
+
+// ---------------------------------------------------------------------------
+// M3: full-resolution GeoTIFF export (tiled, streamed) for band math / terrain
+// ---------------------------------------------------------------------------
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_oshen_geolab_nativebridge_GdalBridge_exportRaster(JNIEnv *env, jobject, jstring jpath, jstring jformula, jstring joutTif) {
+    if (jpath == nullptr || jformula == nullptr || joutTif == nullptr)
+        return env->NewStringUTF("{\"ok\":false,\"error\":\"bad args\"}");
+    std::string path = jstr(env, jpath);
+    std::string formula = jstr(env, jformula);
+    std::string outTif = jstr(env, joutTif);
+    std::string flow;
+    for (char ch : formula) flow += (char) std::tolower((unsigned char) ch);
+    bool isHillshade = (flow == "hillshade");
+    bool isSlope = (flow == "slope");
+    bool isTerrain = isHillshade || isSlope;
+
+    GDALAllRegister();
+    GDALDatasetH ds = GDALOpenEx(path.c_str(), GDAL_OF_READONLY | GDAL_OF_RASTER, nullptr, nullptr, nullptr);
+    if (ds == nullptr) {
+        std::string e = std::string("{\"ok\":false,\"error\":\"") + jsonEscape(CPLGetLastErrorMsg()) + "\"}";
+        return env->NewStringUTF(e.c_str());
+    }
+    int w = GDALGetRasterXSize(ds), h = GDALGetRasterYSize(ds), nb = GDALGetRasterCount(ds);
+    if (w <= 0 || h <= 0 || nb <= 0) {
+        GDALClose(ds);
+        return env->NewStringUTF("{\"ok\":false,\"error\":\"no raster bands\"}");
+    }
+    double gt[6] = {0, 1, 0, 0, 0, 1};
+    GDALGetGeoTransform(ds, gt);
+    OGRSpatialReferenceH srcSrs = (OGRSpatialReferenceH) GDALGetSpatialRef(ds);
+
+    std::vector<bool> used(std::min(nb, 32), false);
+    ExprParser parser(formula);
+    int root = -1;
+    if (!isTerrain) {
+        root = parser.parse();
+        if (!parser.err.empty()) {
+            GDALClose(ds);
+            std::string e = std::string("{\"ok\":false,\"error\":\"formula: ") + jsonEscape(parser.err.c_str()) + "\"}";
+            return env->NewStringUTF(e.c_str());
+        }
+        collectBands(parser.nodes, root, used);
+        bool any = false;
+        for (size_t i = 0; i < used.size(); i++) if (used[i]) any = true;
+        if (!any) {
+            GDALClose(ds);
+            return env->NewStringUTF("{\"ok\":false,\"error\":\"formula uses no band\"}");
+        }
+        for (size_t i = 0; i < used.size(); i++) {
+            if (used[i] && (int) i >= nb) {
+                GDALClose(ds);
+                std::string e = "{\"ok\":false,\"error\":\"formula uses B" + std::to_string(i + 1) + " but raster has " + std::to_string(nb) + "\"}";
+                return env->NewStringUTF(e.c_str());
+            }
+        }
+    } else {
+        used[0] = true;
+    }
+
+    GDALDriverH tifDrv = GDALGetDriverByName("GTiff");
+    if (tifDrv == nullptr) {
+        GDALClose(ds);
+        return env->NewStringUTF("{\"ok\":false,\"error\":\"GTiff driver missing\"}");
+    }
+    char **opts = nullptr;
+    opts = CSLSetNameValue(opts, "COMPRESS", "LZW");
+    opts = CSLSetNameValue(opts, "TILED", "YES");
+    opts = CSLSetNameValue(opts, "BIGTIFF", "IF_SAFER");
+    GDALDatasetH out = GDALCreate(tifDrv, outTif.c_str(), w, h, 1, GDT_Float32, opts);
+    CSLDestroy(opts);
+    if (out == nullptr) {
+        std::string e = std::string("{\"ok\":false,\"error\":\"cannot create GeoTIFF: ") + jsonEscape(CPLGetLastErrorMsg()) + "\"}";
+        GDALClose(ds);
+        return env->NewStringUTF(e.c_str());
+    }
+    GDALSetGeoTransform(out, gt);
+    const char *proj = GDALGetProjectionRef(ds);
+    if (proj != nullptr && *proj != '\0') GDALSetProjection(out, proj);
+    GDALRasterBandH outBand = GDALGetRasterBand(out, 1);
+    GDALSetRasterNoDataValue(outBand, -9999.0);
+
+    // terrain resolution
+    double resX = 1.0, resY = 1.0;
+    if (isTerrain) {
+        resX = std::sqrt(gt[1] * gt[1] + gt[4] * gt[4]);
+        resY = std::sqrt(gt[2] * gt[2] + gt[5] * gt[5]);
+        bool geo = srcSrs != nullptr && OSRIsGeographic(srcSrs) == TRUE;
+        if (geo) {
+            double latC = gt[3] + (h * 0.5) * gt[5];
+            if (std::fabs(latC) > 90) latC = 0;
+            resX *= 111320.0 * std::cos(latC * M_PI / 180.0);
+            resY *= 111320.0;
+        }
+        if (!(resX > 0)) resX = 1.0;
+        if (!(resY > 0)) resY = 1.0;
+    }
+    const double az = 315.0 * M_PI / 180.0;
+    const double alt = 45.0 * M_PI / 180.0;
+
+    const int TILE = 512;
+    int pad = isTerrain ? 1 : 0;
+    double sum = 0.0;
+    long long count = 0;
+    float gmin = 1e30f, gmax = -1e30f;
+    std::vector<float> vals(std::min(nb, 32), 0.0f);
+
+    for (int ty = 0; ty < h; ty += TILE) {
+        int th = std::min(TILE, h - ty);
+        for (int tx = 0; tx < w; tx += TILE) {
+            int tw = std::min(TILE, w - tx);
+            int pw = tw + 2 * pad, ph = th + 2 * pad;
+            std::vector<std::vector<float>> tileBands(std::min(nb, 32));
+            std::vector<std::vector<unsigned char>> tileOk(std::min(nb, 32));
+
+            for (int b = 0; b < (int) used.size(); b++) {
+                if (!used[b]) continue;
+                GDALRasterBandH band = GDALGetRasterBand(ds, b + 1);
+                int rx0 = std::max(0, tx - pad);
+                int ry0 = std::max(0, ty - pad);
+                int rx1 = std::min(w, tx + tw + pad);
+                int ry1 = std::min(h, ty + th + pad);
+                int rw = rx1 - rx0, rh = ry1 - ry0;
+                std::vector<float> tmp((size_t) rw * rh);
+                if (GDALRasterIO(band, GF_Read, rx0, ry0, rw, rh, tmp.data(), rw, rh, GDT_Float32, 0, 0) != CE_None) {
+                    GDALClose(out);
+                    GDALClose(ds);
+                    std::string e = std::string("{\"ok\":false,\"error\":\"read: ") + jsonEscape(CPLGetLastErrorMsg()) + "\"}";
+                    return env->NewStringUTF(e.c_str());
+                }
+                int hnd = 0;
+                double nd = GDALGetRasterNoDataValue(band, &hnd);
+                tileBands[b].assign((size_t) pw * ph, 0.0f);
+                tileOk[b].assign((size_t) pw * ph, 0);
+                for (int pr = 0; pr < ph; pr++) {
+                    for (int pc = 0; pc < pw; pc++) {
+                        int gx = std::clamp(tx - pad + pc, 0, w - 1);
+                        int gy = std::clamp(ty - pad + pr, 0, h - 1);
+                        int sx = std::clamp(gx, rx0, rx1 - 1) - rx0;
+                        int sy = std::clamp(gy, ry0, ry1 - 1) - ry0;
+                        size_t si = (size_t) sy * rw + sx;
+                        float v = tmp[si];
+                        bool ok = std::isfinite(v) && !(hnd && (double) v == nd);
+                        size_t di = (size_t) pr * pw + pc;
+                        tileBands[b][di] = ok ? v : 0.0f;
+                        tileOk[b][di] = ok ? 1 : 0;
+                    }
+                }
+            }
+
+            std::vector<float> tileOut((size_t) tw * th, -9999.0f);
+            for (int r = 0; r < th; r++) {
+                for (int c = 0; c < tw; c++) {
+                    size_t di = (size_t) (r + pad) * pw + (c + pad);
+                    bool ok = true;
+                    for (int b = 0; b < (int) used.size(); b++) {
+                        if (used[b] && !tileOk[b][di]) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (!ok) continue;
+                    float v = 0.0f;
+                    if (isTerrain) {
+                        const std::vector<float> &z = tileBands[0];
+                        auto at = [&](int rr, int cc) -> float {
+                            size_t i2 = (size_t) std::clamp(rr, 0, ph - 1) * pw + std::clamp(cc, 0, pw - 1);
+                            return tileOk[0][i2] ? z[i2] : 0.0f;
+                        };
+                        int rr = r + pad, cc = c + pad;
+                        double dzdx = ((at(rr - 1, cc + 1) + 2 * at(rr, cc + 1) + at(rr + 1, cc + 1)) -
+                                       (at(rr - 1, cc - 1) + 2 * at(rr, cc - 1) + at(rr + 1, cc - 1))) / (8.0 * resX);
+                        double dzdyS = ((at(rr + 1, cc - 1) + 2 * at(rr + 1, cc) + at(rr + 1, cc + 1)) -
+                                        (at(rr - 1, cc - 1) + 2 * at(rr - 1, cc) + at(rr - 1, cc + 1))) / (8.0 * resY);
+                        if (isSlope) {
+                            v = (float) (std::atan(std::sqrt(dzdx * dzdx + dzdyS * dzdyS)) * 180.0 / M_PI);
+                        } else {
+                            double nx = -dzdx, ny = dzdyS, nz = 1.0;
+                            double len = std::sqrt(nx * nx + ny * ny + nz * nz);
+                            double shade = (nx / len) * std::sin(az) * std::cos(alt) +
+                                           (ny / len) * std::cos(az) * std::cos(alt) +
+                                           (nz / len) * std::sin(alt);
+                            v = (float) std::clamp(shade, 0.0, 1.0);
+                        }
+                    } else {
+                        for (int b = 0; b < (int) used.size(); b++) {
+                            if (used[b]) vals[b] = tileBands[b][di];
+                        }
+                        bool bad = false;
+                        v = evalNode(parser.nodes, root, vals, bad);
+                        if (bad || !std::isfinite(v)) continue;
+                    }
+                    tileOut[(size_t) r * tw + c] = v;
+                    sum += v;
+                    count++;
+                    gmin = std::min(gmin, v);
+                    gmax = std::max(gmax, v);
+                }
+            }
+            if (GDALRasterIO(outBand, GF_Write, tx, ty, tw, th, tileOut.data(), tw, th, GDT_Float32, 0, 0) != CE_None) {
+                GDALClose(out);
+                GDALClose(ds);
+                std::string e = std::string("{\"ok\":false,\"error\":\"write: ") + jsonEscape(CPLGetLastErrorMsg()) + "\"}";
+                return env->NewStringUTF(e.c_str());
+            }
+        }
+    }
+
+    GDALClose(out);
+    GDALClose(ds);
+    if (count == 0) return env->NewStringUTF("{\"ok\":false,\"error\":\"no valid values\"}");
+
+    char buf[512];
+    snprintf(buf, sizeof(buf),
+             "{\"ok\":true,\"path\":\"%s\",\"width\":%d,\"height\":%d,\"valid\":%lld,\"stats\":{\"min\":%.6g,\"max\":%.6g,\"mean\":%.6g}}",
+             jsonEscape(outTif.c_str()).c_str(), w, h, count, (double) gmin, (double) gmax, sum / (double) count);
+    return env->NewStringUTF(buf);
+}
