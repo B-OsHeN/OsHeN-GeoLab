@@ -4,7 +4,7 @@ Native Android GIS + remote-sensing app: QGIS-class viewer and raster analysis,
 ENVI-style spectral tools, field/work tools and an on-device AI agent.
 Own branding, English UI, fully offline.
 
-**Status:** M1c — MapLibre map, offline demo style, GDAL 3.12 native bridge (open GeoTIFF/COG/GeoPackage/KML/GeoJSON, vector drawn as GeoJSON layer, raster preview as image overlay), identify, layers panel.
+**Status:** M2 — MapLibre offline map, GDAL 3.12 native (open raster/vector, draw on map), raster analysis tools: band-math spectral indices (ASTER Al-OH B5/B6, kaolinite B7/B6, ferrous B5/B4, iron oxide B2/B1, NDVI, NDWI) and terrain hillshade/slope, each with min/max/mean stats and obsidian→amber preview on the map.
 
 ## Stack
 - Kotlin + Jetpack Compose + Material 3 (dark obsidian/amber theme)

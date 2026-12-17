@@ -1,6 +1,7 @@
 #include <jni.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -418,4 +419,496 @@ Java_com_oshen_geolab_nativebridge_GdalBridge_rasterPng(JNIEnv *env, jobject, js
     out += "],\"bounds\":[" + fmtNum(minLon) + "," + fmtNum(minLat) + "," + fmtNum(maxLon) + "," + fmtNum(maxLat) + "]}";
     GDALClose(ds);
     return env->NewStringUTF(out.c_str());
+}
+
+// ---------------------------------------------------------------------------
+// M2: raster analysis — band math expressions, hillshade, slope
+// ---------------------------------------------------------------------------
+
+namespace {
+
+struct Node {
+    int type;      // 0 num, 1 band, 2 +, 3 -, 4 *, 5 /, 6 ^, 7 neg, 8 func
+    float num;
+    int band;
+    int func;      // 1 sqrt, 2 abs, 3 log, 4 exp
+    int a, b;
+};
+
+struct ExprParser {
+    const std::string &s;
+    size_t p = 0;
+    std::vector<Node> nodes;
+    std::string err;
+
+    explicit ExprParser(const std::string &src) : s(src) {}
+
+    void ws() {
+        while (p < s.size() && (s[p] == ' ' || s[p] == '\t' || s[p] == '\n' || s[p] == '\r')) p++;
+    }
+
+    int add(int type, int a = -1, int b = -1, float num = 0, int band = 0, int func = 0) {
+        nodes.push_back({type, num, band, func, a, b});
+        return (int) nodes.size() - 1;
+    }
+
+    int parse() {
+        int r = parseExpr();
+        ws();
+        if (err.empty() && p != s.size()) err = "unexpected '" + s.substr(p, 8) + "'";
+        return r;
+    }
+
+    int parseExpr() {
+        int a = parseTerm();
+        while (err.empty()) {
+            ws();
+            if (p >= s.size()) break;
+            char c = s[p];
+            if (c == '+' || c == '-') {
+                p++;
+                int b = parseTerm();
+                a = add(c == '+' ? 2 : 3, a, b);
+            } else break;
+        }
+        return a;
+    }
+
+    int parseTerm() {
+        int a = parseFactor();
+        while (err.empty()) {
+            ws();
+            if (p >= s.size()) break;
+            char c = s[p];
+            if (c == '*' || c == '/') {
+                p++;
+                int b = parseFactor();
+                a = add(c == '*' ? 4 : 5, a, b);
+            } else break;
+        }
+        return a;
+    }
+
+    int parseFactor() {
+        int a = parseUnary();
+        ws();
+        if (err.empty() && p < s.size() && s[p] == '^') {
+            p++;
+            int b = parseFactor();
+            a = add(6, a, b);
+        }
+        return a;
+    }
+
+    int parseUnary() {
+        ws();
+        if (p < s.size() && s[p] == '-') {
+            p++;
+            int a = parseUnary();
+            return add(7, a);
+        }
+        if (p < s.size() && s[p] == '+') {
+            p++;
+            return parseUnary();
+        }
+        return parsePrimary();
+    }
+
+    int parsePrimary() {
+        ws();
+        if (p >= s.size()) {
+            err = "unexpected end";
+            return -1;
+        }
+        char c = s[p];
+        if (c == '(') {
+            p++;
+            int a = parseExpr();
+            ws();
+            if (p >= s.size() || s[p] != ')') {
+                if (err.empty()) err = "missing )";
+                return -1;
+            }
+            p++;
+            return a;
+        }
+        if ((c >= '0' && c <= '9') || c == '.') {
+            size_t start = p;
+            while (p < s.size() && ((s[p] >= '0' && s[p] <= '9') || s[p] == '.' || s[p] == 'e' || s[p] == 'E' ||
+                                     ((s[p] == '+' || s[p] == '-') && p > start && (s[p - 1] == 'e' || s[p - 1] == 'E')))) p++;
+            float v = 0;
+            try {
+                v = std::stof(s.substr(start, p - start));
+            } catch (...) {
+                err = "bad number";
+                return -1;
+            }
+            return add(0, -1, -1, v);
+        }
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_') {
+            size_t start = p;
+            while (p < s.size() && ((s[p] >= 'a' && s[p] <= 'z') || (s[p] >= 'A' && s[p] <= 'Z') ||
+                                    (s[p] >= '0' && s[p] <= '9') || s[p] == '_')) p++;
+            std::string id = s.substr(start, p - start);
+            std::string low;
+            for (char ch : id) low += (char) std::tolower((unsigned char) ch);
+            if ((low[0] == 'b' || low[0] == 'x') && low.size() > 1 && low.find_first_not_of("0123456789", 1) == std::string::npos) {
+                int band = std::atoi(low.c_str() + 1);
+                if (band < 1) {
+                    err = "bad band index";
+                    return -1;
+                }
+                return add(1, -1, -1, 0, band);
+            }
+            int fn = 0;
+            if (low == "sqrt") fn = 1;
+            else if (low == "abs") fn = 2;
+            else if (low == "log" || low == "ln") fn = 3;
+            else if (low == "exp") fn = 4;
+            if (fn == 0) {
+                err = "unknown name '" + id + "'";
+                return -1;
+            }
+            ws();
+            if (p >= s.size() || s[p] != '(') {
+                err = "expected ( after " + id;
+                return -1;
+            }
+            p++;
+            int a = parseExpr();
+            ws();
+            if (p >= s.size() || s[p] != ')') {
+                if (err.empty()) err = "missing )";
+                return -1;
+            }
+            p++;
+            return add(8, a, -1, 0, 0, fn);
+        }
+        err = std::string("unexpected '") + c + "'";
+        return -1;
+    }
+};
+
+float evalNode(const std::vector<Node> &nodes, int idx, const std::vector<float> &vals, bool &bad) {
+    const Node &n = nodes[idx];
+    switch (n.type) {
+        case 0: return n.num;
+        case 1: return (n.band >= 1 && n.band <= (int) vals.size()) ? vals[n.band - 1] : 0.0f;
+        case 2: return evalNode(nodes, n.a, vals, bad) + evalNode(nodes, n.b, vals, bad);
+        case 3: return evalNode(nodes, n.a, vals, bad) - evalNode(nodes, n.b, vals, bad);
+        case 4: return evalNode(nodes, n.a, vals, bad) * evalNode(nodes, n.b, vals, bad);
+        case 5: {
+            float b = evalNode(nodes, n.b, vals, bad);
+            float a = evalNode(nodes, n.a, vals, bad);
+            if (b == 0.0f || !std::isfinite(b)) {
+                bad = true;
+                return 0.0f;
+            }
+            return a / b;
+        }
+        case 6: return std::pow(evalNode(nodes, n.a, vals, bad), evalNode(nodes, n.b, vals, bad));
+        case 7: return -evalNode(nodes, n.a, vals, bad);
+        case 8: {
+            float v = evalNode(nodes, n.a, vals, bad);
+            switch (n.func) {
+                case 1: return v < 0 ? (bad = true, 0.0f) : std::sqrt(v);
+                case 2: return std::fabs(v);
+                case 3: return v <= 0 ? (bad = true, 0.0f) : std::log(v);
+                case 4: return std::exp(std::min(v, 80.0f));
+            }
+            return 0.0f;
+        }
+    }
+    return 0.0f;
+}
+
+void collectBands(const std::vector<Node> &nodes, int idx, std::vector<bool> &used) {
+    if (idx < 0) return;
+    const Node &n = nodes[idx];
+    if (n.type == 1 && n.band >= 1 && n.band <= (int) used.size()) used[n.band - 1] = true;
+    if (n.a >= 0) collectBands(nodes, n.a, used);
+    if (n.b >= 0) collectBands(nodes, n.b, used);
+}
+
+const float RAMP[6][4] = {
+    {0.00f, 12, 24, 38},
+    {0.18f, 26, 61, 92},
+    {0.40f, 44, 110, 120},
+    {0.62f, 140, 140, 110},
+    {0.82f, 232, 163, 61},
+    {1.00f, 250, 240, 220},
+};
+
+} // namespace
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_oshen_geolab_nativebridge_GdalBridge_analyzeRaster(JNIEnv *env, jobject, jstring jpath, jstring jformula, jstring joutPng) {
+    if (jpath == nullptr || jformula == nullptr || joutPng == nullptr)
+        return env->NewStringUTF("{\"ok\":false,\"error\":\"bad args\"}");
+    std::string path = jstr(env, jpath);
+    std::string formula = jstr(env, jformula);
+    std::string outPng = jstr(env, joutPng);
+    while (!formula.empty() && (formula.front() == ' ' || formula.front() == '\t')) formula.erase(formula.begin());
+    while (!formula.empty() && (formula.back() == ' ' || formula.back() == '\t')) formula.pop_back();
+    std::string flow;
+    for (char ch : formula) flow += (char) std::tolower((unsigned char) ch);
+
+    bool isHillshade = (flow == "hillshade");
+    bool isSlope = (flow == "slope");
+    bool isTerrain = isHillshade || isSlope;
+
+    GDALAllRegister();
+    GDALDatasetH ds = GDALOpenEx(path.c_str(), GDAL_OF_READONLY | GDAL_OF_RASTER | GDAL_OF_VERBOSE_ERROR, nullptr, nullptr, nullptr);
+    if (ds == nullptr) {
+        std::string e = std::string("{\"ok\":false,\"error\":\"") + jsonEscape(CPLGetLastErrorMsg()) + "\"}";
+        return env->NewStringUTF(e.c_str());
+    }
+    int w = GDALGetRasterXSize(ds), h = GDALGetRasterYSize(ds), nb = GDALGetRasterCount(ds);
+    if (w <= 0 || h <= 0 || nb <= 0) {
+        GDALClose(ds);
+        return env->NewStringUTF("{\"ok\":false,\"error\":\"no raster bands\"}");
+    }
+
+    // georeference
+    double gt[6] = {0, 1, 0, 0, 0, 1};
+    GDALGetGeoTransform(ds, gt);
+    OGRSpatialReferenceH srcSrs = (OGRSpatialReferenceH) GDALGetSpatialRef(ds);
+    OGRCoordinateTransformationH ct = makeToWgs84(srcSrs);
+    double px[4] = {0, (double) w, (double) w, 0};
+    double py[4] = {0, 0, (double) h, (double) h};
+    double lats[4], lons[4];
+    double minLon = 1e300, minLat = 1e300, maxLon = -1e300, maxLat = -1e300;
+    bool cornerOk = true;
+    for (int i = 0; i < 4; i++) {
+        double x = gt[0] + px[i] * gt[1] + py[i] * gt[2];
+        double y = gt[3] + px[i] * gt[4] + py[i] * gt[5];
+        if (ct != nullptr) {
+            if (!OCTTransform(ct, 1, &x, &y, nullptr)) cornerOk = false;
+        }
+        lons[i] = x;
+        lats[i] = y;
+        minLon = std::min(minLon, x); maxLon = std::max(maxLon, x);
+        minLat = std::min(minLat, y); maxLat = std::max(maxLat, y);
+    }
+    if (ct != nullptr) OCTDestroyCoordinateTransformation(ct);
+    if (!cornerOk || !(maxLon - minLon < 350.0)) {
+        minLon = -5.25; maxLon = -5.13; minLat = 30.65; maxLat = 30.74;
+        lons[0] = minLon; lons[1] = maxLon; lons[2] = maxLon; lons[3] = minLon;
+        lats[0] = maxLat; lats[1] = maxLat; lats[2] = minLat; lats[3] = minLat;
+    }
+
+    // decimated analysis grid
+    int outW = w, outH = h;
+    const int MAXDIM = 1536;
+    if (w > MAXDIM || h > MAXDIM) {
+        double s = (double) MAXDIM / (double) std::max(w, h);
+        outW = std::max(1, (int) std::lround(w * s));
+        outH = std::max(1, (int) std::lround(h * s));
+    }
+    size_t np = (size_t) outW * (size_t) outH;
+
+    // decide bands
+    std::vector<bool> used(std::min(nb, 32), false);
+    ExprParser parser(formula);
+    int root = -1;
+    if (!isTerrain) {
+        root = parser.parse();
+        if (!parser.err.empty()) {
+            GDALClose(ds);
+            std::string e = std::string("{\"ok\":false,\"error\":\"formula: ") + jsonEscape(parser.err.c_str()) + "\"}";
+            return env->NewStringUTF(e.c_str());
+        }
+        collectBands(parser.nodes, root, used);
+        bool anyBand = false;
+        for (size_t i = 0; i < used.size(); i++) {
+            if (used[i]) {
+                anyBand = true;
+            }
+        }
+        if (!anyBand) {
+            GDALClose(ds);
+            return env->NewStringUTF("{\"ok\":false,\"error\":\"formula uses no band (use B1, B2...)\"}");
+        }
+        for (size_t i = 0; i < used.size(); i++) {
+            if (used[i] && (int) i >= nb) {
+                GDALClose(ds);
+                std::string e = "{\"ok\":false,\"error\":\"formula uses B" + std::to_string(i + 1) + " but raster has " + std::to_string(nb) + " band" + (nb == 1 ? "" : "s") + "\"}";
+                return env->NewStringUTF(e.c_str());
+            }
+        }
+    } else {
+        used[0] = true;
+    }
+
+    // read bands at grid size
+    std::vector<std::vector<float>> bands(std::min(nb, 32));
+    std::vector<std::vector<unsigned char>> valid(std::min(nb, 32));
+    for (int b = 0; b < (int) used.size(); b++) {
+        if (!used[b]) continue;
+        GDALRasterBandH band = GDALGetRasterBand(ds, b + 1);
+        bands[b].resize(np);
+        CPLErr err = GDALRasterIO(band, GF_Read, 0, 0, w, h, bands[b].data(), outW, outH, GDT_Float32, 0, 0);
+        if (err != CE_None) {
+            GDALClose(ds);
+            std::string e = std::string("{\"ok\":false,\"error\":\"") + jsonEscape(CPLGetLastErrorMsg()) + "\"}";
+            return env->NewStringUTF(e.c_str());
+        }
+        int hnd = 0;
+        double nd = GDALGetRasterNoDataValue(band, &hnd);
+        valid[b].assign(np, 1);
+        for (size_t i = 0; i < np; i++) {
+            float v = bands[b][i];
+            if (!std::isfinite(v) || (hnd && (double) v == nd)) valid[b][i] = 0;
+        }
+    }
+
+    std::vector<float> out(np, 0.0f);
+    std::vector<unsigned char> outOk(np, 0);
+
+    if (isTerrain) {
+        // cell size in metres
+        double resX = std::sqrt(gt[1] * gt[1] + gt[4] * gt[4]);
+        double resY = std::sqrt(gt[2] * gt[2] + gt[5] * gt[5]);
+        bool geo = srcSrs != nullptr && OSRIsGeographic(srcSrs) == TRUE;
+        if (geo) {
+            double latC = (minLat + maxLat) * 0.5 * M_PI / 180.0;
+            resX *= 111320.0 * std::cos(latC);
+            resY *= 111320.0;
+        }
+        if (!(resX > 0)) resX = 1.0;
+        if (!(resY > 0)) resY = 1.0;
+        const std::vector<float> &z = bands[0];
+        const std::vector<unsigned char> &ok = valid[0];
+        auto at = [&](int r, int c) -> float {
+            r = std::clamp(r, 0, outH - 1);
+            c = std::clamp(c, 0, outW - 1);
+            return ok[(size_t) r * outW + c] ? z[(size_t) r * outW + c] : 0.0f;
+        };
+        const double az = 315.0 * M_PI / 180.0;
+        const double alt = 45.0 * M_PI / 180.0;
+        for (int r = 0; r < outH; r++) {
+            for (int c = 0; c < outW; c++) {
+                size_t i = (size_t) r * outW + c;
+                if (!ok[i]) continue;
+                double dzdx = ((at(r - 1, c + 1) + 2 * at(r, c + 1) + at(r + 1, c + 1)) -
+                               (at(r - 1, c - 1) + 2 * at(r, c - 1) + at(r + 1, c - 1))) / (8.0 * resX);
+                double dzdyS = ((at(r + 1, c - 1) + 2 * at(r + 1, c) + at(r + 1, c + 1)) -
+                                (at(r - 1, c - 1) + 2 * at(r - 1, c) + at(r - 1, c + 1))) / (8.0 * resY);
+                if (isSlope) {
+                    double sl = std::atan(std::sqrt(dzdx * dzdx + dzdyS * dzdyS)) * 180.0 / M_PI;
+                    out[i] = (float) sl;
+                    outOk[i] = 1;
+                } else {
+                    double nx = -dzdx, ny = dzdyS, nz = 1.0;
+                    double len = std::sqrt(nx * nx + ny * ny + nz * nz);
+                    nx /= len; ny /= len; nz /= len;
+                    double sx = std::sin(az) * std::cos(alt);
+                    double sy = std::cos(az) * std::cos(alt);
+                    double sz = std::sin(alt);
+                    double shade = nx * sx + ny * sy + nz * sz;
+                    out[i] = (float) std::clamp(shade, 0.0, 1.0);
+                    outOk[i] = 1;
+                }
+            }
+        }
+    } else {
+        std::vector<float> vals(std::min(nb, 32), 0.0f);
+        for (size_t i = 0; i < np; i++) {
+            bool ok = true;
+            for (int b = 0; b < (int) used.size(); b++) {
+                if (!used[b]) continue;
+                if (!valid[b][i]) {
+                    ok = false;
+                    break;
+                }
+                vals[b] = bands[b][i];
+            }
+            if (!ok) continue;
+            bool bad = false;
+            float v = evalNode(parser.nodes, root, vals, bad);
+            if (bad || !std::isfinite(v)) continue;
+            out[i] = v;
+            outOk[i] = 1;
+        }
+    }
+
+    // stats
+    std::vector<float> sample;
+    sample.reserve(np);
+    double sum = 0.0;
+    for (size_t i = 0; i < np; i++) {
+        if (!outOk[i]) continue;
+        sample.push_back(out[i]);
+        sum += out[i];
+    }
+    GDALClose(ds);
+    if (sample.empty()) {
+        return env->NewStringUTF("{\"ok\":false,\"error\":\"no valid values\"}");
+    }
+    double mean = sum / (double) sample.size();
+    double var = 0.0;
+    for (float v : sample) {
+        double d = (double) v - mean;
+        var += d * d;
+    }
+    double sd = std::sqrt(var / (double) sample.size());
+    std::sort(sample.begin(), sample.end());
+    float p2 = sample[(size_t) (sample.size() * 0.02)];
+    float p98 = sample[std::min(sample.size() - 1, (size_t) (sample.size() * 0.98))];
+    float fmin = sample.front(), fmax = sample.back();
+    if (!(p98 > p2)) p98 = p2 + 1.0f;
+
+    std::vector<unsigned char> pr(np), pg(np), pb(np), pa(np);
+    for (size_t i = 0; i < np; i++) {
+        if (!outOk[i]) {
+            pr[i] = pg[i] = pb[i] = pa[i] = 0;
+            continue;
+        }
+        float t = std::clamp((out[i] - p2) / (p98 - p2), 0.0f, 1.0f);
+        int k = 0;
+        while (k < 4 && t > RAMP[k + 1][0]) k++;
+        float f = std::clamp((t - RAMP[k][0]) / (RAMP[k + 1][0] - RAMP[k][0]), 0.0f, 1.0f);
+        pr[i] = (unsigned char) (RAMP[k][1] + (RAMP[k + 1][1] - RAMP[k][1]) * f);
+        pg[i] = (unsigned char) (RAMP[k][2] + (RAMP[k + 1][2] - RAMP[k][2]) * f);
+        pb[i] = (unsigned char) (RAMP[k][3] + (RAMP[k + 1][3] - RAMP[k][3]) * f);
+        pa[i] = 235;
+    }
+
+    GDALDriverH memDrv = GDALGetDriverByName("MEM");
+    GDALDriverH pngDrv = GDALGetDriverByName("PNG");
+    if (memDrv == nullptr || pngDrv == nullptr)
+        return env->NewStringUTF("{\"ok\":false,\"error\":\"MEM or PNG driver missing\"}");
+    GDALDatasetH mem = GDALCreate(memDrv, "", outW, outH, 4, GDT_Byte, nullptr);
+    if (mem == nullptr)
+        return env->NewStringUTF("{\"ok\":false,\"error\":\"cannot create memory dataset\"}");
+    const std::vector<unsigned char> *planes[4] = {&pr, &pg, &pb, &pa};
+    const GDALColorInterp interp[4] = {GCI_RedBand, GCI_GreenBand, GCI_BlueBand, GCI_AlphaBand};
+    for (int b = 0; b < 4; b++) {
+        GDALRasterBandH mb = GDALGetRasterBand(mem, b + 1);
+        GDALSetRasterColorInterpretation(mb, interp[b]);
+        GDALRasterIO(mb, GF_Write, 0, 0, outW, outH, const_cast<unsigned char *>(planes[b]->data()), outW, outH, GDT_Byte, 0, 0);
+    }
+    char **opts = nullptr;
+    opts = CSLSetNameValue(opts, "ZLEVEL", "6");
+    GDALDatasetH png = GDALCreateCopy(pngDrv, outPng.c_str(), mem, FALSE, opts, nullptr, nullptr);
+    CSLDestroy(opts);
+    GDALClose(mem);
+    if (png == nullptr) {
+        std::string e = std::string("{\"ok\":false,\"error\":\"PNG write: ") + jsonEscape(CPLGetLastErrorMsg()) + "\"}";
+        return env->NewStringUTF(e.c_str());
+    }
+    GDALClose(png);
+
+    char buf[512];
+    std::string outj = "{\"ok\":true,\"corners\":[";
+    for (int i = 0; i < 4; i++) {
+        if (i) outj += ",";
+        outj += "[" + fmtNum(lats[i]) + "," + fmtNum(lons[i]) + "]";
+    }
+    outj += "],\"bounds\":[" + fmtNum(minLon) + "," + fmtNum(minLat) + "," + fmtNum(maxLon) + "," + fmtNum(maxLat) + "],\"stats\":{";
+    snprintf(buf, sizeof(buf), "\"min\":%.6g,\"max\":%.6g,\"mean\":%.6g,\"std\":%.6g,\"p2\":%.6g,\"p98\":%.6g",
+             fmin, fmax, mean, sd, p2, p98);
+    outj += buf;
+    outj += ",\"valid\":" + std::to_string((long long) sample.size()) + "}}";
+    return env->NewStringUTF(outj.c_str());
 }

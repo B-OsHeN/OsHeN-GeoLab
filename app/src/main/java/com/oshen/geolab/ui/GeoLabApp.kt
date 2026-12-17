@@ -119,6 +119,22 @@ fun GeoLabApp() {
     var openedFile by remember { mutableStateOf<String?>(null) }
 
     val scope = rememberCoroutineScope()
+    var activeRasterPath by remember { mutableStateOf<String?>(null) }
+    var activeRasterName by remember { mutableStateOf("") }
+
+    val analyze: (String, String) -> Unit = { formula, title ->
+        val src = activeRasterPath
+        if (src == null) {
+            openedFile = "Open a raster first (Open) — analysis needs a raster layer"
+        } else {
+            openedFile = "Computing $title…"
+            scope.launch {
+                val res = withContext(Dispatchers.IO) { analyzeRaster(src, activeRasterName, title, formula) }
+                openedFile = res.label
+                mapRef.value?.let { map -> res.raster?.let { addRasterOverlay(map, it) } }
+            }
+        }
+    }
     val openLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
             try {
@@ -129,6 +145,13 @@ fun GeoLabApp() {
             scope.launch {
                 val result = withContext(Dispatchers.IO) { inspectFile(context, uri) }
                 openedFile = result.label
+                if (result.raster != null) {
+                    activeRasterPath = result.raster.sourcePath
+                    activeRasterName = result.raster.name
+                } else if (result.vectorJson != null) {
+                    activeRasterPath = null
+                    activeRasterName = ""
+                }
                 val map = mapRef.value
                 if (map != null) {
                     result.vectorJson?.let { addVectorOverlay(map, it) }
@@ -194,7 +217,7 @@ fun GeoLabApp() {
                     openedFile = openedFile,
                     onOpen = { openLauncher.launch(arrayOf("*/*")) }
                 )
-                Tab.Tools -> ToolsSheet()
+                Tab.Tools -> ToolsSheet(rasterLoaded = activeRasterPath != null, onAnalyze = analyze)
                 Tab.AI -> AiSheet()
             }
         }
@@ -221,7 +244,9 @@ private fun displayName(context: Context, uri: Uri): String {
 private data class RasterPreview(
     val pngPath: String,
     val corners: List<Pair<Double, Double>>,
-    val bounds: List<Double>
+    val bounds: List<Double>,
+    val sourcePath: String = "",
+    val name: String = ""
 )
 
 private data class InspectResult(
@@ -280,7 +305,7 @@ private fun inspectFile(context: Context, uri: Uri): InspectResult {
                     val bands = r.optInt("bands")
                     return InspectResult(
                         "$name · ${w} x ${h} px · $bands band${if (bands == 1) "" else "s"} · preview on map",
-                        raster = RasterPreview(png.absolutePath, corners, bounds)
+                        raster = RasterPreview(png.absolutePath, corners, bounds, sourcePath = path, name = name)
                     )
                 }
             } else {
@@ -291,6 +316,45 @@ private fun inspectFile(context: Context, uri: Uri): InspectResult {
         InspectResult(base)
     } catch (t: Throwable) {
         InspectResult("Error: ${t.message ?: t.javaClass.simpleName}")
+    }
+}
+
+private fun analyzeRaster(path: String, name: String, title: String, formula: String): InspectResult {
+    return try {
+        val out = File(File(path).parentFile ?: File("/"), "analysis_preview.png")
+        val rjson = GdalBridge.analyzeRaster(path, formula, out.absolutePath)
+        val r = JSONObject(rjson)
+        if (!r.optBoolean("ok")) {
+            return InspectResult("$name · $title failed: ${r.optString("error", "unknown")}")
+        }
+        val c = r.optJSONArray("corners")
+        val b = r.optJSONArray("bounds")
+        if (c == null || c.length() != 4 || b == null || b.length() != 4 || !out.exists()) {
+            return InspectResult("$name · $title: bad result")
+        }
+        val corners = (0 until 4).map { i ->
+            val pair = c.getJSONArray(i)
+            pair.getDouble(0) to pair.getDouble(1)
+        }
+        val bounds = (0 until 4).map { i -> b.getDouble(i) }
+        val st = r.optJSONObject("stats")
+        val min = st?.optDouble("min") ?: 0.0
+        val max = st?.optDouble("max") ?: 0.0
+        val mean = st?.optDouble("mean") ?: 0.0
+        val label = "$name · $title · min ${fmt(min)}  max ${fmt(max)}  mean ${fmt(mean)}"
+        InspectResult(label, raster = RasterPreview(out.absolutePath, corners, bounds, sourcePath = path, name = name))
+    } catch (t: Throwable) {
+        InspectResult("$name · $title failed: ${t.message ?: t.javaClass.simpleName}")
+    }
+}
+
+private fun fmt(v: Double): String {
+    val a = kotlin.math.abs(v)
+    return when {
+        a >= 1000 -> String.format(Locale.US, "%.0f", v)
+        a >= 1 -> String.format(Locale.US, "%.3f", v)
+        a >= 0.001 -> String.format(Locale.US, "%.4f", v)
+        else -> String.format(Locale.US, "%.2e", v)
     }
 }
 
@@ -397,7 +461,7 @@ private fun TopBar(onOpen: () -> Unit) {
             Spacer(Modifier.width(8.dp))
             Surface(color = Ink3, shape = RoundedCornerShape(50)) {
                 Text(
-                    "M1c",
+                    "M2",
                     color = SandDim,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -528,7 +592,7 @@ private fun LayersSheet(
     openedFile: String?,
     onOpen: () -> Unit
 ) {
-    SheetScaffold(title = "Layers", subtitle = "MapLibre map · GDAL 3.12 native · open GeoTIFF / GeoPackage / KML / GeoJSON") {
+    SheetScaffold(title = "Layers", subtitle = "MapLibre map · GDAL 3.12 native · raster analysis tools live") {
         Surface(
             onClick = onOpen,
             color = Ink3,
@@ -572,17 +636,47 @@ private fun LayerRow(name: String, sub: String, color: Color, on: Boolean, onCha
     }
 }
 
+private data class ToolItem(val label: String, val formula: String?, val title: String)
+
 @Composable
-private fun ToolsSheet() {
-    SheetScaffold(title = "Tools", subtitle = "Analysis tools arrive in M2–M3") {
-        ToolRow("Spectral", listOf("Indices", "Band math", "PCA/MNF", "SAM"))
-        ToolRow("Terrain", listOf("Hillshade", "Slope", "Aspect", "Profile"))
-        ToolRow("Output", listOf("GeoTIFF", "COG", "CSV", "Report"))
+private fun ToolsSheet(rasterLoaded: Boolean, onAnalyze: (String, String) -> Unit) {
+    SheetScaffold(
+        title = "Tools",
+        subtitle = if (rasterLoaded) "Running on the open raster · decimated preview analysis"
+        else "Open a raster (GeoTIFF / COG) to run these tools"
+    ) {
+        ToolGroup(
+            "Spectral indices (ASTER / general)",
+            if (rasterLoaded) listOf(
+                ToolItem("Al-OH  B5/B6", "B5/B6", "Al-OH ratio (B5/B6)"),
+                ToolItem("Kaolinite  B7/B6", "B7/B6", "Kaolinite ratio (B7/B6)"),
+                ToolItem("Ferrous  B5/B4", "B5/B4", "Ferrous iron ratio (B5/B4)"),
+                ToolItem("Iron ox  B2/B1", "B2/B1", "Iron oxide ratio (B2/B1)"),
+                ToolItem("NDVI  (B4-B3)/(B4+B3)", "(B4-B3)/(B4+B3)", "NDVI (B4-B3)/(B4+B3)"),
+                ToolItem("NDWI  (B3-B5)/(B3+B5)", "(B3-B5)/(B3+B5)", "NDWI (B3-B5)/(B3+B5)")
+            ) else emptyList(),
+            onAnalyze
+        )
+        ToolGroup(
+            "Terrain (band 1 = DEM)",
+            if (rasterLoaded) listOf(
+                ToolItem("Hillshade", "hillshade", "Hillshade (315°, 45°)"),
+                ToolItem("Slope °", "slope", "Slope (degrees)")
+            ) else emptyList(),
+            onAnalyze
+        )
+        Text(
+            "Custom band math: B1…Bn with + - * / ^ sqrt abs log exp (e.g. (B1-B2)/(B1+B2)) arrives with the expression box next.",
+            color = SandDim,
+            fontSize = 11.sp,
+            lineHeight = 16.sp,
+            modifier = Modifier.padding(top = 10.dp)
+        )
     }
 }
 
 @Composable
-private fun ToolRow(group: String, tools: List<String>) {
+private fun ToolGroup(group: String, tools: List<ToolItem>, onAnalyze: (String, String) -> Unit) {
     Text(
         group.uppercase(),
         color = SandDim,
@@ -590,20 +684,30 @@ private fun ToolRow(group: String, tools: List<String>) {
         fontWeight = FontWeight.SemiBold,
         modifier = Modifier.padding(top = 12.dp, bottom = 6.dp)
     )
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        tools.forEach { tool ->
-            Surface(
-                modifier = Modifier.weight(1f),
-                color = Ink3,
-                shape = RoundedCornerShape(12.dp)
-            ) {
-                Text(
-                    tool,
-                    color = Sand,
-                    fontSize = 12.sp,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier.fillMaxWidth().padding(vertical = 11.dp, horizontal = 2.dp)
-                )
+    if (tools.isEmpty()) {
+        Text("Open a raster first", color = Line, fontSize = 12.sp)
+        return
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        tools.chunked(2).forEach { row ->
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                row.forEach { tool ->
+                    Surface(
+                        onClick = { tool.formula?.let { onAnalyze(it, tool.title) } },
+                        modifier = Modifier.weight(1f),
+                        color = Ink3,
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text(
+                            tool.label,
+                            color = Sand,
+                            fontSize = 12.sp,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp, horizontal = 4.dp)
+                        )
+                    }
+                }
+                if (row.size == 1) Spacer(Modifier.weight(1f))
             }
         }
     }

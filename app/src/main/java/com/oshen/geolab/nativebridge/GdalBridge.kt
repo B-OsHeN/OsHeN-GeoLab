@@ -17,4 +17,11 @@ object GdalBridge {
 
     /** Renders a stretched preview PNG (<=1024 px) + WGS84 corners/bounds as JSON, or {"ok":false,"error":...}. */
     external fun rasterPng(path: String, outPng: String): String
+
+    /**
+     * M2 raster analysis: band-math expression (B1..Bn, + - * / ^, sqrt/abs/log/exp)
+     * or "hillshade" / "slope" on band 1. Writes a PNG preview, returns
+     * {"ok":true,"corners":[...],"bounds":[...],"stats":{"min","max","mean","std","p2","p98","valid"}}.
+     */
+    external fun analyzeRaster(path: String, formula: String, outPng: String): String
 }
