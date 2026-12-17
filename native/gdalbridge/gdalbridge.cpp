@@ -68,7 +68,7 @@ static OGRCoordinateTransformationH makeToWgs84(OGRSpatialReferenceH src) {
     OGRSpatialReferenceH d = OSRNewSpatialReference(nullptr);
     OSRSetFromUserInput(d, "EPSG:4326");
     OSRSetAxisMappingStrategy(d, OAMS_TRADITIONAL_GIS_ORDER);
-    OGRCoordinateTransformationH ct = OGRCreateCoordinateTransformation(s, d);
+    OGRCoordinateTransformationH ct = OCTNewCoordinateTransformation(s, d);
     OSRDestroySpatialReference(s);
     OSRDestroySpatialReference(d);
     return ct;
