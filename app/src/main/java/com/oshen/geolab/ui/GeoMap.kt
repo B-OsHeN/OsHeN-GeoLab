@@ -51,7 +51,7 @@ fun GeoMap(
                 map.setStyle(Style.Builder().fromJson(styleJson)) {
                     currentOnReady.value(map)
                     val pos = map.cameraPosition
-                    currentOnCamera.value(pos.target.latitude, pos.target.longitude, pos.zoom)
+                    pos.target?.let { currentOnCamera.value(it.latitude, it.longitude, pos.zoom) }
                 }
                 map.moveCamera(
                     CameraUpdateFactory.newCameraPosition(
@@ -63,7 +63,7 @@ fun GeoMap(
                 )
                 map.addOnCameraIdleListener {
                     val pos = map.cameraPosition
-                    currentOnCamera.value(pos.target.latitude, pos.target.longitude, pos.zoom)
+                    pos.target?.let { currentOnCamera.value(it.latitude, it.longitude, pos.zoom) }
                 }
                 map.addOnMapClickListener { latLng ->
                     currentOnTap.value(latLng.latitude, latLng.longitude)
