@@ -30,4 +30,16 @@ object GdalBridge {
      * nodata -9999). Returns {"ok":true,"path","width","height","valid","stats":{min,max,mean}}.
      */
     external fun exportRaster(path: String, formula: String, outTif: String): String
+
+    /** Mean (valid pixels) value of every band of a raster, sampled on a stride grid. */
+    external fun rasterMeanSpectrum(path: String): FloatArray?
+
+    /** Spectral Angle Mapper (Rust core): angles in degrees for nlib library rows of n bands. */
+    external fun samMatch(spectrum: FloatArray, library: FloatArray, nlib: Int): FloatArray?
+
+    /** Continuum removal (Rust core): spectrum divided by its upper convex hull. */
+    external fun continuumRemoved(spectrum: FloatArray, wavelengths: FloatArray): FloatArray?
+
+    /** PCA (Rust core) on npix x nbands row-major data; returns JSON eigenvalues/loadings/scores. */
+    external fun pcaRun(data: FloatArray, npix: Int, nbands: Int, ncomp: Int): String
 }

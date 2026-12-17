@@ -56,6 +56,18 @@ jobs:
           ./vcpkg/vcpkg install "gdal[core,geos,sqlite3,png,jpeg,expat]:arm64-android" \
             --x-buildtrees-root="$RUNNER_TEMP/vcpkg-buildtrees"
 
+      - name: Set up Rust (arm64-android)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Build Rust spectral core (arm64-android)
+        run: |
+          set -e
+          LINKER="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang"
+          CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$LINKER" cargo build --manifest-path native/geolab_core/Cargo.toml --target aarch64-linux-android --release
+          ls -lh native/geolab_core/target/aarch64-linux-android/release/libgeolab_core.a
+
       - name: Build GDAL JNI bridge
         run: |
           set -e

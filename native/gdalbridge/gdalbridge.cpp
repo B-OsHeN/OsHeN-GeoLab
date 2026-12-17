@@ -1131,3 +1131,141 @@ Java_com_oshen_geolab_nativebridge_GdalBridge_exportRaster(JNIEnv *env, jobject,
              jsonEscape(outTif.c_str()).c_str(), w, h, count, (double) gmin, (double) gmax, sum / (double) count);
     return env->NewStringUTF(buf);
 }
+
+// ---------------------------------------------------------------------------
+// M3b: Rust spectral core wrappers (SAM, continuum removal, PCA)
+// ---------------------------------------------------------------------------
+
+extern "C" {
+int gl_sam_match(const float *spectrum, int n, const float *library, int nlib, float *out_angles);
+int gl_continuum_removed(const float *wl, const float *spec, int n, float *out);
+int gl_pca(const float *data, int npix, int nbands, int ncomp,
+           float *out_scores, float *out_loadings, float *out_eig);
+}
+
+extern "C" JNIEXPORT jfloatArray JNICALL
+Java_com_oshen_geolab_nativebridge_GdalBridge_rasterMeanSpectrum(JNIEnv *env, jobject, jstring jpath) {
+    if (jpath == nullptr) return nullptr;
+    std::string path = jstr(env, jpath);
+    GDALAllRegister();
+    GDALDatasetH ds = GDALOpenEx(path.c_str(), GDAL_OF_READONLY | GDAL_OF_RASTER, nullptr, nullptr, nullptr);
+    if (ds == nullptr) return nullptr;
+    int w = GDALGetRasterXSize(ds), h = GDALGetRasterYSize(ds), nb = GDALGetRasterCount(ds);
+    if (w <= 0 || h <= 0 || nb <= 0) {
+        GDALClose(ds);
+        return nullptr;
+    }
+    // sample on a stride grid up to ~200k pixels to keep it fast on huge files
+    long long total = (long long) w * h;
+    int stride = 1;
+    while (total / ((long long) stride * stride) > 200000) stride++;
+    int sw = (w + stride - 1) / stride, sh = (h + stride - 1) / stride;
+    std::vector<double> sums(nb, 0.0);
+    std::vector<long long> counts(nb, 0);
+    for (int b = 0; b < nb; b++) {
+        GDALRasterBandH band = GDALGetRasterBand(ds, b + 1);
+        std::vector<float> buf((size_t) sw * sh);
+        if (GDALRasterIO(band, GF_Read, 0, 0, w, h, buf.data(), sw, sh, GDT_Float32, 0, 0) != CE_None) {
+            GDALClose(ds);
+            return nullptr;
+        }
+        int hasNd = 0;
+        double nd = GDALGetRasterNoDataValue(band, &hasNd);
+        for (float v : buf) {
+            if (!std::isfinite(v)) continue;
+            if (hasNd && (double) v == nd) continue;
+            sums[b] += (double) v;
+            counts[b]++;
+        }
+    }
+    GDALClose(ds);
+    jfloatArray out = env->NewFloatArray(nb);
+    if (out == nullptr) return nullptr;
+    std::vector<float> means(nb, 0.0f);
+    for (int b = 0; b < nb; b++) {
+        means[b] = counts[b] > 0 ? (float) (sums[b] / (double) counts[b]) : 0.0f;
+    }
+    env->SetFloatArrayRegion(out, 0, nb, means.data());
+    return out;
+}
+
+extern "C" JNIEXPORT jfloatArray JNICALL
+Java_com_oshen_geolab_nativebridge_GdalBridge_samMatch(JNIEnv *env, jobject,
+                                                       jfloatArray jspectrum, jfloatArray jlibrary, jint nlib) {
+    if (jspectrum == nullptr || jlibrary == nullptr || nlib <= 0) return nullptr;
+    jsize n = env->GetArrayLength(jspectrum);
+    jsize libLen = env->GetArrayLength(jlibrary);
+    if (n <= 0 || (long long) n * nlib > (long long) libLen) return nullptr;
+    std::vector<float> spec(n), lib(libLen), out(nlib);
+    env->GetFloatArrayRegion(jspectrum, 0, n, spec.data());
+    env->GetFloatArrayRegion(jlibrary, 0, libLen, lib.data());
+    if (gl_sam_match(spec.data(), n, lib.data(), nlib, out.data()) != 0) return nullptr;
+    jfloatArray res = env->NewFloatArray(nlib);
+    if (res == nullptr) return nullptr;
+    env->SetFloatArrayRegion(res, 0, nlib, out.data());
+    return res;
+}
+
+extern "C" JNIEXPORT jfloatArray JNICALL
+Java_com_oshen_geolab_nativebridge_GdalBridge_continuumRemoved(JNIEnv *env, jobject,
+                                                               jfloatArray jspec, jfloatArray jwl) {
+    if (jspec == nullptr || jwl == nullptr) return nullptr;
+    jsize n = env->GetArrayLength(jspec);
+    if (n <= 0 || env->GetArrayLength(jwl) != n) return nullptr;
+    std::vector<float> spec(n), wl(n), out(n);
+    env->GetFloatArrayRegion(jspec, 0, n, spec.data());
+    env->GetFloatArrayRegion(jwl, 0, n, wl.data());
+    if (gl_continuum_removed(wl.data(), spec.data(), n, out.data()) != 0) return nullptr;
+    jfloatArray res = env->NewFloatArray(n);
+    if (res == nullptr) return nullptr;
+    env->SetFloatArrayRegion(res, 0, n, out.data());
+    return res;
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_oshen_geolab_nativebridge_GdalBridge_pcaRun(JNIEnv *env, jobject,
+                                                     jfloatArray jdata, jint npix, jint nbands, jint ncomp) {
+    if (jdata == nullptr || npix <= 1 || nbands <= 0 || ncomp <= 0 || ncomp > nbands) {
+        return env->NewStringUTF("{\"ok\":false,\"error\":\"bad args\"}");
+    }
+    jsize len = env->GetArrayLength(jdata);
+    if ((long long) npix * nbands > (long long) len) {
+        return env->NewStringUTF("{\"ok\":false,\"error\":\"data too short\"}");
+    }
+    std::vector<float> data((size_t) npix * nbands);
+    env->GetFloatArrayRegion(jdata, 0, npix * nbands, data.data());
+    std::vector<float> scores((size_t) npix * ncomp), loadings((size_t) ncomp * nbands), eig(ncomp);
+    if (gl_pca(data.data(), npix, nbands, ncomp, scores.data(), loadings.data(), eig.data()) != 0) {
+        return env->NewStringUTF("{\"ok\":false,\"error\":\"pca failed\"}");
+    }
+    std::string out = "{\"ok\":true,\"eigenvalues\":[";
+    for (int i = 0; i < ncomp; i++) {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "%s%.6g", i ? "," : "", (double) eig[i]);
+        out += buf;
+    }
+    out += "],\"loadings\":[";
+    for (int c = 0; c < ncomp; c++) {
+        if (c) out += ",";
+        out += "[";
+        for (int b = 0; b < nbands; b++) {
+            char buf[64];
+            snprintf(buf, sizeof(buf), "%s%.6g", b ? "," : "", (double) loadings[c * nbands + b]);
+            out += buf;
+        }
+        out += "]";
+    }
+    out += "],\"scores\":[";
+    for (int p = 0; p < npix; p++) {
+        if (p) out += ",";
+        out += "[";
+        for (int c = 0; c < ncomp; c++) {
+            char buf[64];
+            snprintf(buf, sizeof(buf), "%s%.6g", c ? "," : "", (double) scores[p * ncomp + c]);
+            out += buf;
+        }
+        out += "]";
+    }
+    out += "]}";
+    return env->NewStringUTF(out.c_str());
+}

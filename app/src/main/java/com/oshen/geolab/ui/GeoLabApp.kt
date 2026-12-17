@@ -62,6 +62,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.oshen.geolab.nativebridge.GdalBridge
+import com.oshen.geolab.spectral.SensorPreset
+import com.oshen.geolab.spectral.formatHits
+import com.oshen.geolab.spectral.matchSceneSpectrum
 import com.oshen.geolab.ui.theme.Amber
 import com.oshen.geolab.ui.theme.Clay
 import com.oshen.geolab.ui.theme.Ink
@@ -304,7 +307,7 @@ fun GeoLabApp() {
                     onToggle = toggleLayer,
                     onRemove = removeLayer
                 )
-                Tab.Tools -> ToolsSheet(rasterLoaded = activeRasterPath != null, onAnalyze = analyze, exportTitle = lastTitle, onExport = exportTif)
+                Tab.Tools -> ToolsSheet(rasterLoaded = activeRasterPath != null, rasterPath = activeRasterPath, onAnalyze = analyze, exportTitle = lastTitle, onExport = exportTif)
                 Tab.AI -> AiSheet()
             }
         }
@@ -835,11 +838,17 @@ private data class ToolItem(val label: String, val formula: String?, val title: 
 @Composable
 private fun ToolsSheet(
     rasterLoaded: Boolean,
+    rasterPath: String?,
     onAnalyze: (String, String) -> Unit,
     exportTitle: String,
     onExport: () -> Unit
 ) {
     var custom by remember { mutableStateOf("") }
+    val toolScope = rememberCoroutineScope()
+    val context = LocalContext.current
+    var sensor by remember { mutableStateOf(SensorPreset.ASTER) }
+    var matching by remember { mutableStateOf(false) }
+    var matchText by remember { mutableStateOf("") }
     SheetScaffold(
         title = "Tools",
         subtitle = if (rasterLoaded) "Running on the open raster · preview on map + full-res GeoTIFF export"
@@ -899,6 +908,74 @@ private fun ToolsSheet(
             colors = ButtonDefaults.buttonColors(containerColor = Amber, contentColor = Ink)
         ) {
             Text("Run custom formula", fontWeight = FontWeight.SemiBold)
+        }
+
+        Text(
+            "SPECTRAL LIBRARY · USGS v7 (1553 spectra)",
+            color = SandDim,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.padding(top = 14.dp, bottom = 6.dp)
+        )
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            SensorPreset.entries.forEach { p ->
+                val active = p == sensor
+                Surface(
+                    onClick = { sensor = p },
+                    color = if (active) Amber else Ink3,
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text(
+                        when (p) {
+                            SensorPreset.ASTER -> "ASTER"
+                            SensorPreset.LANDSAT89 -> "Landsat 8/9"
+                            SensorPreset.SENTINEL2 -> "Sentinel-2"
+                        },
+                        color = if (active) Ink else Sand,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp, horizontal = 2.dp)
+                    )
+                }
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        Button(
+            onClick = {
+                val path = rasterPath ?: return@Button
+                matching = true
+                matchText = "Matching scene spectrum against USGS v7…"
+                toolScope.launch {
+                    val text = withContext(Dispatchers.IO) {
+                        try {
+                            formatHits(sensor, matchSceneSpectrum(context, path, sensor))
+                        } catch (t: Throwable) {
+                            "SAM failed: ${t.message ?: t.javaClass.simpleName}"
+                        }
+                    }
+                    matchText = text
+                    matching = false
+                }
+            },
+            enabled = rasterLoaded && !matching,
+            shape = RoundedCornerShape(14.dp),
+            colors = ButtonDefaults.buttonColors(containerColor = Amber, contentColor = Ink)
+        ) {
+            Text(if (matching) "Matching…" else "SAM match scene spectrum", fontWeight = FontWeight.SemiBold)
+        }
+        if (matchText.isNotEmpty()) {
+            Spacer(Modifier.height(8.dp))
+            Surface(color = Ink3, shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
+                Text(
+                    matchText,
+                    color = Sand,
+                    fontSize = 11.sp,
+                    lineHeight = 16.sp,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                )
+            }
         }
 
         Text(
