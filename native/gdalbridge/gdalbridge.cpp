@@ -81,6 +81,56 @@ Java_com_oshen_geolab_nativebridge_GdalBridge_gdalVersion(JNIEnv *env, jobject) 
     return env->NewStringUTF(v ? v : "unknown");
 }
 
+// ---------------------------------------------------------------------------
+// M6a: CRS support — PROJ data dir + WGS84 <-> any EPSG/PROJ CRS transform
+// ---------------------------------------------------------------------------
+extern "C" JNIEXPORT void JNICALL
+Java_com_oshen_geolab_nativebridge_GdalBridge_setProjDataDir(JNIEnv *env, jobject, jstring jdir) {
+    std::string dir = jstr(env, jdir);
+    if (dir.empty()) return;
+    const char *paths[2] = {dir.c_str(), nullptr};
+    OSRSetPROJSearchPaths(paths);
+}
+
+// x,y are WGS84 lon,lat when inverse=false, or coordinates in `crs` when inverse=true.
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_oshen_geolab_nativebridge_GdalBridge_crsTransform(JNIEnv *env, jobject, jdouble xIn, jdouble yIn, jstring jcrs, jboolean inverse) {
+    if (jcrs == nullptr) return env->NewStringUTF("{\"ok\":false,\"error\":\"no CRS\"}");
+    std::string crs = jstr(env, jcrs);
+    OGRSpatialReferenceH wgs = OSRNewSpatialReference(nullptr);
+    OGRSpatialReferenceH other = OSRNewSpatialReference(nullptr);
+    if (wgs == nullptr || other == nullptr) {
+        if (wgs) OSRDestroySpatialReference(wgs);
+        if (other) OSRDestroySpatialReference(other);
+        return env->NewStringUTF("{\"ok\":false,\"error\":\"out of memory\"}");
+    }
+    OSRSetAxisMappingStrategy(wgs, OAMS_TRADITIONAL_GIS_ORDER);
+    OSRSetFromUserInput(wgs, "EPSG:4326");
+    OSRSetAxisMappingStrategy(other, OAMS_TRADITIONAL_GIS_ORDER);
+    if (OSRSetFromUserInput(other, crs.c_str()) != OGRERR_NONE) {
+        std::string e = std::string("{\"ok\":false,\"error\":\"unknown CRS: ") + jsonEscape(crs.c_str()) + "\"}";
+        OSRDestroySpatialReference(wgs);
+        OSRDestroySpatialReference(other);
+        return env->NewStringUTF(e.c_str());
+    }
+    OGRCoordinateTransformationH ct = OCTNewCoordinateTransformation(inverse ? other : wgs, inverse ? wgs : other);
+    if (ct == nullptr) {
+        OSRDestroySpatialReference(wgs);
+        OSRDestroySpatialReference(other);
+        return env->NewStringUTF("{\"ok\":false,\"error\":\"cannot create transformation\"}");
+    }
+    double x = xIn, y = yIn, z = 0.0;
+    int ok = OCTTransform(ct, 1, &x, &y, &z);
+    OCTDestroyCoordinateTransformation(ct);
+    OSRDestroySpatialReference(wgs);
+    OSRDestroySpatialReference(other);
+    if (!ok || !std::isfinite(x) || !std::isfinite(y)) {
+        return env->NewStringUTF("{\"ok\":false,\"error\":\"point outside CRS domain\"}");
+    }
+    std::string out = "{\"ok\":true,\"x\":" + fmtNum(x) + ",\"y\":" + fmtNum(y) + "}";
+    return env->NewStringUTF(out.c_str());
+}
+
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_oshen_geolab_nativebridge_GdalBridge_fileInfo(JNIEnv *env, jobject, jstring jpath) {
     if (jpath == nullptr) return env->NewStringUTF("no path");

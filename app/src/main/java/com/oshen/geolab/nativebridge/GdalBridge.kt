@@ -1,5 +1,8 @@
 package com.oshen.geolab.nativebridge
 
+import android.content.Context
+import java.io.File
+
 /**
  * Thin JNI wrapper around libgdalbridge.so (GDAL 3.12 + PROJ + GEOS + SQLite,
  * built statically for arm64-v8a in CI).
@@ -9,8 +12,53 @@ object GdalBridge {
         System.loadLibrary("gdalbridge")
     }
 
+    @Volatile
+    private var projReady = false
+
+    /**
+     * Extract bundled PROJ data (proj.db) from assets to app files and point PROJ at it.
+     * Must be called once before any CRS/GDAL operation. Safe to call repeatedly.
+     */
+    fun initProj(context: Context) {
+        if (projReady) return
+        synchronized(this) {
+            if (projReady) return
+            try {
+                val app = context.applicationContext
+                val dir = File(app.filesDir, "proj").apply { mkdirs() }
+                val db = File(dir, "proj.db")
+                if (!db.exists() || db.length() == 0L) {
+                    val names = try { app.assets.list("proj") } catch (_: Throwable) { null } ?: emptyArray()
+                    for (name in names) {
+                        try {
+                            app.assets.open("proj/$name").use { input ->
+                                File(dir, name).outputStream().use { out -> input.copyTo(out) }
+                            }
+                        } catch (_: Throwable) {
+                        }
+                    }
+                }
+                if (db.exists() && db.length() > 0L) {
+                    setProjDataDir(dir.absolutePath)
+                }
+            } catch (_: Throwable) {
+            }
+            projReady = true
+        }
+    }
+
     external fun gdalVersion(): String
     external fun fileInfo(path: String): String
+
+    /** Point PROJ at a directory that contains proj.db. */
+    external fun setProjDataDir(dir: String)
+
+    /**
+     * Transform a point between WGS84 and `target` (any "EPSG:xxxx" or PROJ string).
+     * inverse=false: (x=lon, y=lat) WGS84 -> target x,y. inverse=true: target x,y -> (x=lon, y=lat) WGS84.
+     * Returns {"ok":true,"x":..,"y":..} or {"ok":false,"error":".."}.
+     */
+    external fun crsTransform(x: Double, y: Double, target: String, inverse: Boolean): String
 
     /** First vector layer as a WGS84 GeoJSON FeatureCollection wrapped in a JSON envelope, or {"ok":false}. */
     external fun vectorGeoJson(path: String, maxFeatures: Int): String

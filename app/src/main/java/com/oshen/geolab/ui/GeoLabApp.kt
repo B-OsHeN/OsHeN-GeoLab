@@ -1,6 +1,8 @@
 package com.oshen.geolab.ui
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.location.Location
@@ -78,6 +80,8 @@ import androidx.core.content.ContextCompat
 import org.maplibre.android.style.layers.PropertyFactory.visibility
 import org.maplibre.android.style.sources.GeoJsonSource
 import com.oshen.geolab.agent.GeoAgent
+import com.oshen.geolab.crs.CoordFormat
+import com.oshen.geolab.crs.Coordinates
 import com.oshen.geolab.export.DxfExporter
 import com.oshen.geolab.nativebridge.GdalBridge
 import com.oshen.geolab.spectral.SensorPreset
@@ -103,11 +107,13 @@ import org.maplibre.android.geometry.LatLngBounds
 import org.maplibre.android.geometry.LatLngQuad
 import org.maplibre.android.maps.MapLibreMap
 import org.maplibre.android.style.layers.CircleLayer
+import org.maplibre.android.style.layers.FillLayer
 import org.maplibre.android.style.layers.LineLayer
 import org.maplibre.android.style.layers.PropertyFactory.circleColor
 import org.maplibre.android.style.layers.PropertyFactory.circleRadius
 import org.maplibre.android.style.layers.PropertyFactory.circleStrokeColor
 import org.maplibre.android.style.layers.PropertyFactory.circleStrokeWidth
+import org.maplibre.android.style.layers.PropertyFactory.fillColor
 import org.maplibre.android.style.layers.PropertyFactory.lineColor
 import org.maplibre.android.style.layers.PropertyFactory.lineWidth
 import org.maplibre.android.style.layers.PropertyFactory.rasterOpacity
@@ -145,6 +151,7 @@ private data class LayerEntry(
 @Composable
 fun GeoLabApp() {
     val context = LocalContext.current
+    remember { GdalBridge.initProj(context.applicationContext); true }
     var tab by remember { mutableStateOf(Tab.Layers) }
     var sheetOpen by remember { mutableStateOf(false) }
 
@@ -156,6 +163,19 @@ fun GeoLabApp() {
     var openedFile by remember { mutableStateOf<String?>(null) }
     var camLat by remember { mutableStateOf(20.0) }
     var camZoom by remember { mutableStateOf(1.4) }
+
+    // M6a: coordinates HUD, grid overlay, bundled world outline
+    val worldLand = remember { readAsset(context, "ne_110m_countries_compact.geojson") }
+    val worldCoast = remember { readAsset(context, "ne_110m_coastline_compact.geojson") }
+    var coordFormat by remember { mutableStateOf(CoordFormat.DD) }
+    var customCrs by remember { mutableStateOf<String?>(null) }
+    var gridMode by remember { mutableStateOf(GridMode.OFF) }
+    var worldBaseOn by remember { mutableStateOf(true) }
+    var lastTap by remember { mutableStateOf<Pair<Double, Double>?>(null) }
+    var gotoText by remember { mutableStateOf("") }
+    val hudLine: String = lastTap?.let {
+        Coordinates.format(it.first, it.second, coordFormat, customCrs)
+    } ?: "Tap the map for coordinates"
 
     val layers = remember { mutableStateListOf<LayerEntry>() }
     var nextLayerId by remember { mutableStateOf(1) }
@@ -239,6 +259,63 @@ fun GeoLabApp() {
         measuring = false
         syncField()
         openedFile = "Measurement cleared"
+    }
+    val copyHud: () -> Unit = {
+        try {
+            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText("GeoLab coordinate", hudLine))
+            openedFile = "Copied to clipboard: $hudLine"
+        } catch (t: Throwable) {
+            openedFile = "Copy failed: ${t.message ?: t.javaClass.simpleName}"
+        }
+    }
+    val cycleFormat: () -> Unit = {
+        val formats = if (customCrs != null) CoordFormat.entries else CoordFormat.entries.filter { it != CoordFormat.EPSG }
+        val idx = formats.indexOf(coordFormat)
+        coordFormat = formats[(idx + 1) % formats.size]
+    }
+    val cycleGrid: () -> Unit = {
+        val modes = GridMode.entries
+        gridMode = modes[(modes.indexOf(gridMode) + 1) % modes.size]
+    }
+    val setWorldBase: (Boolean) -> Unit = { on ->
+        worldBaseOn = on
+        val st = mapRef.value?.style
+        if (st != null) {
+            try {
+                listOf("world_fill", "world_line").forEach { lid ->
+                    st.getLayer(lid)?.setProperties(visibility(if (on) "visible" else "none"))
+                }
+            } catch (_: Exception) {
+            }
+        }
+    }
+    val goToCoordinate: () -> Unit = {
+        val parsed = Coordinates.parse(gotoText)
+        if (parsed == null) {
+            openedFile = "Could not parse that coordinate — try 30.12 -5.45 · 30°07'N 5°27'W · 29N 456789 3345678 · 29SND1234567890 · EPSG:32629 456789 3345678"
+        } else {
+            lastTap = parsed.lat to parsed.lon
+            val z = if (camZoom < 5.0) 10.0 else camZoom
+            mapRef.value?.animateCamera(CameraUpdateFactory.newLatLngZoom(LatLng(parsed.lat, parsed.lon), z))
+            openedFile = "Go to ${Coordinates.formatDd(parsed.lat, parsed.lon)} (${parsed.note})"
+        }
+    }
+    val applyCrs: (String) -> Unit = { raw ->
+        val crs = raw.trim().uppercase().replace(" ", "")
+        if (crs.isEmpty()) {
+            customCrs = null
+            if (coordFormat == CoordFormat.EPSG) coordFormat = CoordFormat.DD
+            openedFile = "Custom CRS cleared — HUD back to WGS84"
+        } else if (!Regex("^EPSG:\\d{3,6}$").matches(crs)) {
+            openedFile = "Enter a CRS code like EPSG:32629 or EPSG:2154"
+        } else if (!Coordinates.validateCrs(crs)) {
+            openedFile = "CRS $crs not recognised by PROJ (proj.db missing or unknown code)"
+        } else {
+            customCrs = crs
+            coordFormat = CoordFormat.EPSG
+            openedFile = "Custom CRS set: $crs — HUD now shows coordinates in $crs"
+        }
     }
     val exportWaypoints: () -> Unit = {
         if (waypoints.isEmpty()) openedFile = "No waypoints yet — capture one first"
@@ -576,6 +653,7 @@ fun GeoLabApp() {
                 modifier = Modifier.fillMaxSize(),
                 onReady = { map ->
                     mapRef.value = map
+                    addWorldBase(map, worldLand, worldCoast)
                     ensureFieldLayers(map)
                     pushFieldOverlays(map, waypoints, track, measurePts)
                 },
@@ -585,6 +663,7 @@ fun GeoLabApp() {
                     camZoom = zoom
                 },
                 onTap = { lat, lon ->
+                    lastTap = lat to lon
                     if (measuring) {
                         measurePts.add(lat to lon)
                         syncField()
@@ -604,7 +683,27 @@ fun GeoLabApp() {
                     }
                 }
             )
-            StatusChip(status, Modifier.align(Alignment.TopStart).padding(12.dp))
+            CoordGridOverlay(
+                map = mapRef.value,
+                mode = gridMode,
+                format = coordFormat,
+                camLat = camLat,
+                camZoom = camZoom,
+                modifier = Modifier.fillMaxSize()
+            )
+            Column(Modifier.align(Alignment.TopStart).padding(12.dp)) {
+                StatusChip(hudLine, Modifier.clickable { copyHud() })
+                if (measuring) {
+                    Spacer(Modifier.height(4.dp))
+                    StatusChip(status)
+                }
+                Spacer(Modifier.height(6.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    MiniChip(coordFormat.label, onClick = cycleFormat)
+                    MiniChip("Grid: ${gridMode.label}", onClick = cycleGrid)
+                    MiniChip("Copy", onClick = copyHud)
+                }
+            }
             ScaleBar(camLat, camZoom, Modifier.align(Alignment.BottomStart).padding(16.dp))
         }
     }
@@ -622,7 +721,13 @@ fun GeoLabApp() {
                     openedFile = openedFile,
                     onOpen = { openLauncher.launch(arrayOf("*/*")) },
                     onToggle = toggleLayer,
-                    onRemove = removeLayer
+                    onRemove = removeLayer,
+                    worldBaseOn = worldBaseOn,
+                    onWorldBase = setWorldBase,
+                    gridMode = gridMode,
+                    onGridCycle = cycleGrid,
+                    coordFormat = coordFormat,
+                    onFormatCycle = cycleFormat
                 )
                 Tab.Tools -> ToolsSheet(
                     rasterLoaded = activeRasterPath != null,
@@ -647,7 +752,17 @@ fun GeoLabApp() {
                     onExportWaypoints = exportWaypoints,
                     onExportTrack = exportTrack,
                     onExportDxf = exportDxf,
-                    onReport = makeReport
+                    onReport = makeReport,
+                    coordLine = hudLine,
+                    coordFormat = coordFormat,
+                    customCrs = customCrs,
+                    gridMode = gridMode,
+                    gotoText = gotoText,
+                    onGotoText = { gotoText = it },
+                    onGoto = goToCoordinate,
+                    onFormat = { coordFormat = it },
+                    onGrid = { gridMode = it },
+                    onApplyCrs = applyCrs
                 )
                 Tab.AI -> AiSheet(aiLog = aiLog, onAsk = runAgent)
             }
@@ -980,8 +1095,8 @@ private fun addBasemapLayer(map: MapLibreMap, port: Int) {
         val url = "http://127.0.0.1:$port/t/{z}/{x}/{y}"
         style.addSource(RasterSource("basemap_src", url, 256))
         val layer = RasterLayer("basemap_layer", "basemap_src")
-        val below = style.layers.firstOrNull { it.id != "basemap_layer" }?.id
-        if (below != null) style.addLayerBelow(layer, below) else style.addLayer(layer)
+        // sit above the bundled world outline but below user overlays/field layers
+        if (style.getLayer("world_line") != null) style.addLayerAbove(layer, "world_line") else style.addLayer(layer)
     } catch (_: Exception) {
     }
 }
@@ -1099,7 +1214,7 @@ private fun TopBar(onOpen: () -> Unit) {
             Spacer(Modifier.width(8.dp))
             Surface(color = Ink3, shape = RoundedCornerShape(50)) {
                 Text(
-                    "M3",
+                    "M6",
                     color = SandDim,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -1190,6 +1305,36 @@ private fun StatusChip(text: String, modifier: Modifier = Modifier) {
 }
 
 @Composable
+private fun MiniChip(text: String, onClick: () -> Unit) {
+    Surface(onClick = onClick, color = Ink.copy(alpha = 0.85f), shape = RoundedCornerShape(50)) {
+        Text(
+            text,
+            color = Amber,
+            fontSize = 10.sp,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+        )
+    }
+}
+
+@Composable
+private fun FormatChip(label: String, selected: Boolean, onClick: () -> Unit) {
+    Surface(
+        onClick = onClick,
+        color = if (selected) Amber else Ink3,
+        shape = RoundedCornerShape(50)
+    ) {
+        Text(
+            label,
+            color = if (selected) Ink else Sand,
+            fontSize = 11.sp,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+        )
+    }
+}
+
+@Composable
 private fun ScaleBar(lat: Double, zoom: Double, modifier: Modifier = Modifier) {
     // metres per dp (MapLibre world = 512 dp at zoom 0)
     val mPerDp = 78271.517 * cos(Math.toRadians(lat.coerceIn(-85.0, 85.0))) / 2.0.pow(zoom)
@@ -1247,7 +1392,13 @@ private fun LayersSheet(
     openedFile: String?,
     onOpen: () -> Unit,
     onToggle: (LayerEntry, Boolean) -> Unit,
-    onRemove: (LayerEntry) -> Unit
+    onRemove: (LayerEntry) -> Unit,
+    worldBaseOn: Boolean,
+    onWorldBase: (Boolean) -> Unit,
+    gridMode: GridMode,
+    onGridCycle: () -> Unit,
+    coordFormat: CoordFormat,
+    onFormatCycle: () -> Unit
 ) {
     SheetScaffold(title = "Layers", subtitle = "Opened layers from any location on Earth · projected to WGS84") {
         Surface(
@@ -1266,6 +1417,21 @@ private fun LayersSheet(
             }
         }
         Spacer(Modifier.height(8.dp))
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("World outline (offline fallback)", color = Sand, fontSize = 13.sp)
+                Text("Bundled Natural Earth 110m · shown under your layers", color = SandDim, fontSize = 11.sp)
+            }
+            Switch(
+                checked = worldBaseOn,
+                onCheckedChange = onWorldBase,
+                colors = SwitchDefaults.colors(checkedThumbColor = Ink, checkedTrackColor = Amber)
+            )
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(vertical = 6.dp)) {
+            MiniChip("Coords: ${coordFormat.label}", onClick = onFormatCycle)
+            MiniChip("Grid: ${gridMode.label}", onClick = onGridCycle)
+        }
         if (layers.isEmpty()) {
             Text(
                 "No layers yet. Open a vector or raster file — it is drawn on the map and appears here.",
@@ -1336,9 +1502,20 @@ private fun ToolsSheet(
     onExportWaypoints: () -> Unit,
     onExportTrack: () -> Unit,
     onExportDxf: () -> Unit,
-    onReport: () -> Unit
+    onReport: () -> Unit,
+    coordLine: String,
+    coordFormat: CoordFormat,
+    customCrs: String?,
+    gridMode: GridMode,
+    gotoText: String,
+    onGotoText: (String) -> Unit,
+    onGoto: () -> Unit,
+    onFormat: (CoordFormat) -> Unit,
+    onGrid: (GridMode) -> Unit,
+    onApplyCrs: (String) -> Unit
 ) {
     var custom by remember { mutableStateOf("") }
+    var crsInput by remember { mutableStateOf(customCrs ?: "") }
     val toolScope = rememberCoroutineScope()
     val context = LocalContext.current
     var sensor by remember { mutableStateOf(SensorPreset.ASTER) }
@@ -1351,6 +1528,89 @@ private fun ToolsSheet(
         subtitle = if (rasterLoaded) "Running on the open raster · preview on map + full-res GeoTIFF export"
         else "Open a raster (GeoTIFF / COG) to run these tools"
     ) {
+        Text(
+            "COORDINATES & GRID · ANY LOCATION / CRS",
+            color = SandDim,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.padding(top = 4.dp, bottom = 6.dp)
+        )
+        Surface(color = Ink3, shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(horizontal = 12.dp, vertical = 9.dp)) {
+                Text("Position: $coordLine", color = Sand, fontSize = 12.sp)
+                Text(
+                    "Datum WGS84 (EPSG:4326)" + (customCrs?.let { " · custom display CRS $it" } ?: ""),
+                    color = SandDim,
+                    fontSize = 11.sp
+                )
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            listOf(CoordFormat.DD, CoordFormat.DMS, CoordFormat.UTM, CoordFormat.MGRS).forEach { f ->
+                FormatChip(f.label, f == coordFormat, onClick = { onFormat(f) })
+            }
+            if (customCrs != null) FormatChip(customCrs, coordFormat == CoordFormat.EPSG, onClick = { onFormat(CoordFormat.EPSG) })
+        }
+        Spacer(Modifier.height(8.dp))
+        OutlinedTextField(
+            value = gotoText,
+            onValueChange = onGotoText,
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(14.dp),
+            singleLine = true,
+            placeholder = { Text("Go to: 30.12 -5.45 · 30°07'N 5°27'W · 29N 456789 3345678 · 29SND1234567890 · EPSG:32629 456789 3345678", color = SandDim, fontSize = 11.sp) },
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedBorderColor = Amber,
+                unfocusedBorderColor = Line,
+                focusedTextColor = Sand,
+                unfocusedTextColor = Sand,
+                cursorColor = Amber
+            )
+        )
+        Spacer(Modifier.height(6.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Button(
+                onClick = onGoto,
+                enabled = gotoText.isNotBlank(),
+                shape = RoundedCornerShape(14.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = Amber, contentColor = Ink)
+            ) {
+                Text("Go to", fontWeight = FontWeight.SemiBold)
+            }
+            Text("Grid", color = SandDim, fontSize = 11.sp)
+            GridMode.entries.forEach { g ->
+                FormatChip(g.label, g == gridMode, onClick = { onGrid(g) })
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(
+                value = crsInput,
+                onValueChange = { crsInput = it },
+                modifier = Modifier.weight(1f),
+                shape = RoundedCornerShape(12.dp),
+                singleLine = true,
+                placeholder = { Text("Display CRS e.g. EPSG:32629", color = SandDim, fontSize = 11.sp) },
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = Amber,
+                    unfocusedBorderColor = Line,
+                    focusedTextColor = Sand,
+                    unfocusedTextColor = Sand,
+                    cursorColor = Amber
+                )
+            )
+            Surface(onClick = { onApplyCrs(crsInput) }, color = Ink3, shape = RoundedCornerShape(12.dp)) {
+                Text("Set CRS", color = Amber, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp))
+            }
+            if (customCrs != null) {
+                Surface(onClick = { crsInput = ""; onApplyCrs("") }, color = Ink3, shape = RoundedCornerShape(12.dp)) {
+                    Text("Clear", color = SandDim, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp))
+                }
+            }
+        }
+        Spacer(Modifier.height(12.dp))
+
         Text(
             "FIELD TOOLS · works anywhere on Earth",
             color = SandDim,
@@ -1828,6 +2088,21 @@ private fun writeCsvToDownloads(context: Context, fileName: String, content: Str
         "Saved CSV → $fileName (${content.lines().size - 1} rows) in Download/OsHeN-GeoLab"
     } catch (t: Throwable) {
         "CSV export failed: ${t.message ?: t.javaClass.simpleName}"
+    }
+}
+
+private fun addWorldBase(map: MapLibreMap, landJson: String, coastJson: String) {
+    val style = map.style ?: return
+    try {
+        if (style.getSource("world_land") == null) {
+            style.addSource(GeoJsonSource("world_land", landJson))
+            style.addLayer(FillLayer("world_fill", "world_land").withProperties(fillColor("#1B232D")))
+        }
+        if (style.getSource("world_coast") == null) {
+            style.addSource(GeoJsonSource("world_coast", coastJson))
+            style.addLayer(LineLayer("world_line", "world_coast").withProperties(lineColor("#3B4859"), lineWidth(0.8f)))
+        }
+    } catch (_: Exception) {
     }
 }
 

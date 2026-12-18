@@ -56,6 +56,16 @@ jobs:
           ./vcpkg/vcpkg install "gdal[core,geos,sqlite3,png,jpeg,expat]:arm64-android" \
             --x-buildtrees-root="$RUNNER_TEMP/vcpkg-buildtrees"
 
+      - name: Bundle PROJ database (proj.db) into assets
+        run: |
+          set -e
+          SRC=$(find vcpkg/installed/arm64-android -name proj.db | head -1)
+          if [ -z "$SRC" ]; then echo "proj.db not found in vcpkg install"; exit 1; fi
+          mkdir -p app/src/main/assets/proj
+          cp "$SRC" app/src/main/assets/proj/proj.db
+          cp "$(dirname "$SRC")/proj.ini" app/src/main/assets/proj/ 2>/dev/null || true
+          ls -lh app/src/main/assets/proj/
+
       - name: Set up Rust (arm64-android)
         uses: dtolnay/rust-toolchain@stable
         with:
