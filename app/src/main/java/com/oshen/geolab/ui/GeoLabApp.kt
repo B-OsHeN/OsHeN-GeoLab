@@ -84,10 +84,17 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import org.maplibre.android.style.layers.PropertyFactory.visibility
 import org.maplibre.android.style.sources.GeoJsonSource
+import com.oshen.geolab.IncomingIntent
 import com.oshen.geolab.agent.GeoAgent
 import com.oshen.geolab.crs.CoordFormat
 import com.oshen.geolab.crs.Coordinates
+import com.oshen.geolab.crs.ParsedCoordinate
 import com.oshen.geolab.export.DxfExporter
+import com.oshen.geolab.export.Gpx
+import com.oshen.geolab.export.GpxRoute
+import com.oshen.geolab.export.GpxTrack
+import com.oshen.geolab.export.GpxWaypoint
+import com.oshen.geolab.export.Kml
 import com.oshen.geolab.nativebridge.GdalBridge
 import com.oshen.geolab.project.ProjectData
 import com.oshen.geolab.project.ProjectLayer
@@ -216,6 +223,10 @@ fun GeoLabApp() {
     }
     var worldBaseOn by remember { mutableStateOf(restored?.worldBaseOn ?: true) }
     var lastTap by remember { mutableStateOf(restored?.lastTap) }
+    var units by remember {
+        mutableStateOf(runCatching { UnitSystem.valueOf(restored?.units ?: "METRIC") }.getOrDefault(UnitSystem.METRIC))
+    }
+    var pendingFocus by remember { mutableStateOf<Pair<Double, Double>?>(null) }
     var gotoText by remember { mutableStateOf("") }
     val hudLine: String = lastTap?.let {
         Coordinates.format(it.first, it.second, coordFormat, customCrs)
@@ -383,6 +394,20 @@ fun GeoLabApp() {
             openedFile = "Copy failed: ${t.message ?: t.javaClass.simpleName}"
         }
     }
+    val shareHud: () -> Unit = {
+        try {
+            val ll = lastTap
+            val geo = if (ll != null) String.format(Locale.US, "geo:%.6f,%.6f", ll.first, ll.second) else ""
+            val body = hudLine + (if (geo.isNotEmpty()) "\n$geo" else "") + "\n— OsHeN GeoLab"
+            val send = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_TEXT, body)
+            }
+            context.startActivity(Intent.createChooser(send, "Share coordinates"))
+        } catch (t: Throwable) {
+            openedFile = "Share failed: ${t.message ?: t.javaClass.simpleName}"
+        }
+    }
     val cycleFormat: () -> Unit = {
         val formats = if (customCrs != null) CoordFormat.entries else CoordFormat.entries.filter { it != CoordFormat.EPSG }
         val idx = formats.indexOf(coordFormat)
@@ -481,6 +506,98 @@ fun GeoLabApp() {
             }
         }
     }
+    val gpxWaypoints: () -> List<GpxWaypoint> = {
+        waypoints.map { GpxWaypoint(it.name, it.lat, it.lon, it.notes, it.time) }
+    }
+    val gpxRoutes: () -> List<GpxRoute> = {
+        shapes.map { GpxRoute(it.name, it.pts, it.kind == "Polygon") }
+    }
+    val gpxTracks: () -> List<GpxTrack> = {
+        if (track.size >= 2) listOf(GpxTrack("GPS track", track.toList())) else emptyList()
+    }
+    val exportGpx: () -> Unit = {
+        if (waypoints.isEmpty() && shapes.isEmpty() && track.size < 2) {
+            openedFile = "Nothing to export yet — capture waypoints, record a track or save a shape first"
+        } else {
+            scope.launch {
+                openedFile = withContext(Dispatchers.IO) {
+                    try {
+                        val content = Gpx.build(gpxWaypoints(), gpxTracks(), gpxRoutes())
+                        val dir = File(context.cacheDir, "exports").apply { mkdirs() }
+                        val f = File(dir, "geolab_export.gpx")
+                        f.writeText(content)
+                        publishToDownloads(context, f, "geolab_export.gpx", "application/gpx+xml")
+                        "Saved GPX → geolab_export.gpx (${waypoints.size} waypoints, ${shapes.size} routes/polygons, ${track.size} track pts) in Download/OsHeN-GeoLab"
+                    } catch (t: Throwable) {
+                        "GPX export failed: ${t.message ?: t.javaClass.simpleName}"
+                    }
+                }
+            }
+        }
+    }
+    val exportKml: () -> Unit = {
+        if (waypoints.isEmpty() && shapes.isEmpty() && track.size < 2) {
+            openedFile = "Nothing to export yet — capture waypoints, record a track or save a shape first"
+        } else {
+            scope.launch {
+                openedFile = withContext(Dispatchers.IO) {
+                    try {
+                        val content = Kml.build(gpxWaypoints(), gpxTracks(), gpxRoutes())
+                        val dir = File(context.cacheDir, "exports").apply { mkdirs() }
+                        val f = File(dir, "geolab_export.kml")
+                        f.writeText(content)
+                        publishToDownloads(context, f, "geolab_export.kml", "application/vnd.google-earth.kml+xml")
+                        "Saved KML → geolab_export.kml (${waypoints.size} placemarks, ${shapes.size} shapes, ${track.size} track pts) in Download/OsHeN-GeoLab"
+                    } catch (t: Throwable) {
+                        "KML export failed: ${t.message ?: t.javaClass.simpleName}"
+                    }
+                }
+            }
+        }
+    }
+    val importGpxKmlText: (String, String) -> String = { fileName, xml ->
+        val isKml = fileName.lowercase(Locale.US).endsWith(".kml") ||
+            xml.take(2000).contains("<kml", ignoreCase = true)
+        val parsed = if (isKml) Kml.parse(xml) else Gpx.parse(xml)
+        if (parsed == null) {
+            "Could not parse $fileName — expected GPX or KML"
+        } else {
+            var nWp = 0
+            var nShape = 0
+            parsed.waypoints.forEach { w ->
+                val id = wpCounter++
+                val nm = w.name.ifBlank { String.format(Locale.US, "WP%02d", id) }
+                val tm = w.time.ifBlank { ProjectData.now() }
+                waypoints.add(Waypoint(id, nm.take(60), w.lat, w.lon, tm, w.notes.take(500), WP_COLORS[0]))
+                nWp++
+            }
+            parsed.routes.forEach { r ->
+                val pts = if (r.closed && r.pts.size >= 3 && r.pts.first() == r.pts.last()) r.pts.dropLast(1) else r.pts
+                if (pts.size >= 2) {
+                    val id = shapeCounter++
+                    val kind = if (r.closed && pts.size >= 3) "Polygon" else "Route"
+                    val nm = r.name.ifBlank { String.format(Locale.US, "Shape%02d", id) }
+                    shapes.add(ShapeEntry(id, nm.take(60), kind, pts, SHAPE_COLORS[(id - 1).mod(SHAPE_COLORS.size)], ProjectData.now()))
+                    nShape++
+                }
+            }
+            parsed.tracks.forEach { t ->
+                if (t.pts.size >= 2) {
+                    if (track.isEmpty()) {
+                        track.clear()
+                        t.pts.forEach { track.add(it) }
+                    } else {
+                        val id = shapeCounter++
+                        val nm = t.name.ifBlank { String.format(Locale.US, "Route%02d", id) }
+                        shapes.add(ShapeEntry(id, nm.take(60), "Route", t.pts, SHAPE_COLORS[(id - 1).mod(SHAPE_COLORS.size)], ProjectData.now()))
+                    }
+                    nShape++
+                }
+            }
+            syncField()
+            "Imported $fileName · $nWp waypoint(s), $nShape route/track/shape(s)"
+        }
+    }
     val makeReport: () -> Unit = {
         val map = mapRef.value
         if (map == null) {
@@ -527,6 +644,7 @@ fun GeoLabApp() {
             customCrs = customCrs,
             gridMode = gridMode.name,
             worldBaseOn = worldBaseOn,
+            units = units.name,
             wpCounter = wpCounter,
             nextLayerId = nextLayerId,
             shapeCounter = shapeCounter,
@@ -560,6 +678,7 @@ fun GeoLabApp() {
         customCrs = data.customCrs
         gridMode = runCatching { GridMode.valueOf(data.gridMode) }.getOrDefault(GridMode.OFF)
         worldBaseOn = data.worldBaseOn
+        units = runCatching { UnitSystem.valueOf(data.units) }.getOrDefault(UnitSystem.METRIC)
         lastTap = data.lastTap
         camLat = data.camLat
         camLon = data.camLon
@@ -690,66 +809,125 @@ fun GeoLabApp() {
         }
     }
 
-    val openLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) {
-            try {
-                context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            } catch (_: Exception) {
+    val openAsLayer: (Uri) -> Unit = { uri ->
+        openedFile = "Reading…"
+        scope.launch {
+            val result = withContext(Dispatchers.IO) { inspectFile(context, uri) }
+            openedFile = result.label
+            val map = mapRef.value
+            val id = "lyr_${nextLayerId++}"
+            if (result.raster != null) {
+                activeRasterPath = result.raster.sourcePath
+                activeRasterName = result.raster.name
+                activeRasterLayerId = id
+                layers.add(
+                    0,
+                    LayerEntry(
+                        id = id,
+                        name = result.raster.name,
+                        kind = "Raster",
+                        sub = "GDAL · ${result.raster.width} × ${result.raster.height} px · ${result.raster.bands} band${if (result.raster.bands == 1) "" else "s"}",
+                        color = Moss,
+                        layerIds = listOf("${id}_layer"),
+                        raster = result.raster
+                    )
+                )
+                if (map != null) addRasterOverlay(map, id, result.raster)
+            } else if (result.vectorJson != null) {
+                layers.add(
+                    0,
+                    LayerEntry(
+                        id = id,
+                        name = result.vectorName.ifEmpty { "Vector layer" },
+                        kind = "Vector",
+                        sub = "GDAL · ${result.vectorSub}",
+                        color = Amber,
+                        layerIds = listOf("${id}_line", "${id}_pt"),
+                        geojson = result.vectorJson
+                    )
+                )
+                if (map != null) addVectorOverlay(map, id, result.vectorJson)
             }
-            val picked = displayName(context, uri)
-            if (picked.lowercase().endsWith(".mbtiles")) {
-                openedFile = "Opening offline basemap…"
-                scope.launch {
-                    val ok = withContext(Dispatchers.IO) { mbtiles.start(context, uri) }
-                    if (ok) {
-                        val map = mapRef.value
-                        if (map != null) addBasemapLayer(map, mbtiles.port)
-                        openedFile = "Offline basemap · ${mbtiles.info}"
-                    } else {
-                        openedFile = "MBTiles failed: ${mbtiles.info}"
-                    }
+        }
+    }
+    val openPicked: (Uri) -> Unit = { uri ->
+        try {
+            context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        } catch (_: Exception) {
+        }
+        val picked = displayName(context, uri)
+        val lower = picked.lowercase(Locale.US)
+        if (lower.endsWith(".mbtiles")) {
+            openedFile = "Opening offline basemap…"
+            scope.launch {
+                val ok = withContext(Dispatchers.IO) { mbtiles.start(context, uri) }
+                if (ok) {
+                    val map = mapRef.value
+                    if (map != null) addBasemapLayer(map, mbtiles.port)
+                    openedFile = "Offline basemap · ${mbtiles.info}"
+                } else {
+                    openedFile = "MBTiles failed: ${mbtiles.info}"
                 }
-                return@rememberLauncherForActivityResult
             }
+        } else if (lower.endsWith(".gpx") || lower.endsWith(".kml")) {
+            openedFile = "Reading $picked…"
+            scope.launch {
+                val text = withContext(Dispatchers.IO) { ProjectStore.readFromUri(context, uri) }
+                openedFile = if (text == null) "Cannot read $picked" else importGpxKmlText(picked, text)
+            }
+        } else if (lower.endsWith(".json")) {
             openedFile = "Reading…"
             scope.launch {
-                val result = withContext(Dispatchers.IO) { inspectFile(context, uri) }
-                openedFile = result.label
-                val map = mapRef.value
-                val id = "lyr_${nextLayerId++}"
-                if (result.raster != null) {
-                    activeRasterPath = result.raster.sourcePath
-                    activeRasterName = result.raster.name
-                    activeRasterLayerId = id
-                    layers.add(
-                        0,
-                        LayerEntry(
-                            id = id,
-                            name = result.raster.name,
-                            kind = "Raster",
-                            sub = "GDAL · ${result.raster.width} × ${result.raster.height} px · ${result.raster.bands} band${if (result.raster.bands == 1) "" else "s"}",
-                            color = Moss,
-                            layerIds = listOf("${id}_layer"),
-                            raster = result.raster
-                        )
-                    )
-                    if (map != null) addRasterOverlay(map, id, result.raster)
-                } else if (result.vectorJson != null) {
-                    layers.add(
-                        0,
-                        LayerEntry(
-                            id = id,
-                            name = result.vectorName.ifEmpty { "Vector layer" },
-                            kind = "Vector",
-                            sub = "GDAL · ${result.vectorSub}",
-                            color = Amber,
-                            layerIds = listOf("${id}_line", "${id}_pt"),
-                            geojson = result.vectorJson
-                        )
-                    )
-                    if (map != null) addVectorOverlay(map, id, result.vectorJson)
-                } else if (map != null) {
-                    result.raster?.let { addRasterOverlay(map, id, it) }
+                val text = withContext(Dispatchers.IO) { ProjectStore.readFromUri(context, uri) }
+                val project = if (text != null && text.contains("oshen-geolab-project")) ProjectData.fromJson(text) else null
+                if (project != null) {
+                    val imported = withContext(Dispatchers.IO) { ProjectStore.importAttachments(context, project) }
+                    applyProject(imported)
+                    openedFile = "Project opened · ${imported.layers.size} layer(s), ${imported.waypoints.size} waypoint(s), ${imported.shapes.size} shape(s)"
+                } else {
+                    openAsLayer(uri)
+                }
+            }
+        } else {
+            openAsLayer(uri)
+        }
+    }
+    val openLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) openPicked(uri)
+    }
+
+    // M6c: locations / files shared into GeoLab from other apps (ACTION_VIEW geo: and ACTION_SEND)
+    val sharedPayload = IncomingIntent.pending
+    LaunchedEffect(sharedPayload) {
+        val p = sharedPayload ?: return@LaunchedEffect
+        IncomingIntent.pending = null
+        fun openTarget(lat: Double, lon: Double, note: String, label: String) {
+            lastTap = lat to lon
+            gotoText = Coordinates.formatDd(lat, lon)
+            val map = mapRef.value
+            if (map != null) {
+                map.animateCamera(CameraUpdateFactory.newLatLngZoom(LatLng(lat, lon), if (camZoom < 5.0) 12.0 else camZoom))
+            } else {
+                pendingFocus = lat to lon
+            }
+            openedFile = "$label ${Coordinates.formatDd(lat, lon)} ($note)"
+        }
+        when (p.kind) {
+            "file" -> p.uri?.let { openPicked(it) }
+            "geo" -> {
+                val parsed = parseGeoUri(p.text)
+                if (parsed != null) openTarget(parsed.lat, parsed.lon, parsed.note, "Opened shared location")
+                else {
+                    gotoText = p.text.take(200)
+                    openedFile = "Shared location could not be parsed — check the Go to field"
+                }
+            }
+            else -> {
+                val parsed = extractCoordinateText(p.text)
+                if (parsed != null) openTarget(parsed.lat, parsed.lon, parsed.note, "Opened shared coordinate")
+                else {
+                    gotoText = p.text.take(200)
+                    openedFile = "Shared text placed in Go to — edit it or paste coordinates"
                 }
             }
         }
@@ -903,6 +1081,12 @@ fun GeoLabApp() {
                             }
                         }
                         map.moveCamera(CameraUpdateFactory.newLatLngZoom(LatLng(restored.camLat, restored.camLon), restored.camZoom))
+                    } else if (layers.isNotEmpty()) {
+                        restoreLayersOnMap(map, layers.map { it.toProject() }, fit = false)
+                    }
+                    pendingFocus?.let { ll ->
+                        map.moveCamera(CameraUpdateFactory.newLatLngZoom(LatLng(ll.first, ll.second), 12.0))
+                        pendingFocus = null
                     }
                     pushFieldOverlays(map, waypoints, track, measurePts, shapes)
                 },
@@ -919,9 +1103,9 @@ fun GeoLabApp() {
                         val dist = measureDistance(measurePts)
                         val area = measureArea(measurePts)
                         status = if (measurePts.size >= 3)
-                            String.format(Locale.US, "Measure · %.2f km line · %.3f km² area · %d pts", dist / 1000.0, area / 1e6, measurePts.size)
+                            "Measure · ${formatDistance(dist, units)} line · ${formatArea(area, units)} area · ${measurePts.size} pts"
                         else
-                            String.format(Locale.US, "Measure · %.2f km · %d pts (tap more map points)", dist / 1000.0, measurePts.size)
+                            "Measure · ${formatDistance(dist, units)} · ${measurePts.size} pts (tap more map points)"
                     } else {
                         val ns = if (lat >= 0) "N" else "S"
                         val ew = if (lon >= 0) "E" else "W"
@@ -951,9 +1135,10 @@ fun GeoLabApp() {
                     MiniChip(coordFormat.label, onClick = cycleFormat)
                     MiniChip("Grid: ${gridMode.label}", onClick = cycleGrid)
                     MiniChip("Copy", onClick = copyHud)
+                    MiniChip("Share", onClick = shareHud)
                 }
             }
-            ScaleBar(camLat, camZoom, Modifier.align(Alignment.BottomStart).padding(16.dp))
+            ScaleBar(camLat, camZoom, units, Modifier.align(Alignment.BottomStart).padding(16.dp))
         }
     }
 
@@ -1025,7 +1210,12 @@ fun GeoLabApp() {
                     onFocusShape = focusShape,
                     onDeleteShape = deleteShape,
                     onExportProject = { exportProjectLauncher.launch(ProjectStore.FILE_NAME) },
-                    onImportProject = { importProjectLauncher.launch(arrayOf("application/json", "text/plain", "*/*")) }
+                    onImportProject = { importProjectLauncher.launch(arrayOf("application/json", "text/plain", "*/*")) },
+                    units = units,
+                    onUnits = { units = it },
+                    onExportGpx = exportGpx,
+                    onExportKml = exportKml,
+                    onImportFile = { openLauncher.launch(arrayOf("*/*")) }
                 )
                 Tab.AI -> AiSheet(aiLog = aiLog, onAsk = runAgent)
             }
@@ -1121,6 +1311,39 @@ private fun displayName(context: Context, uri: Uri): String {
     } catch (_: Exception) {
     }
     return name
+}
+
+private fun parseGeoUri(raw: String): ParsedCoordinate? {
+    val body = raw.trim().removePrefix("geo:").substringBefore(";")
+    val first = body.substringBefore("?").trim()
+    val query = body.substringAfter("?", "")
+    val nums = first.split(",").mapNotNull { it.trim().toDoubleOrNull() }
+    if (nums.size >= 2 && (nums[0] != 0.0 || nums[1] != 0.0) && nums[0] in -90.0..90.0 && nums[1] in -180.0..180.0) {
+        return ParsedCoordinate(nums[0], nums[1], "geo: link")
+    }
+    val q = Regex("[?&]q=([^&]+)").find(query)?.groupValues?.get(1)
+    if (q != null) {
+        val decoded = runCatching { java.net.URLDecoder.decode(q, "UTF-8") }.getOrDefault(q)
+        return extractCoordinateText(decoded) ?: Coordinates.parse(decoded.substringBefore("(").replace(",", " "))
+    }
+    return Coordinates.parse(first.replaceFirst(",", " "))
+}
+
+/** Pull a WGS84 lat/lon out of shared text, map links or geo: URLs. */
+private fun extractCoordinateText(raw: String): ParsedCoordinate? {
+    val t = raw.trim()
+    if (t.isEmpty()) return null
+    if (t.startsWith("geo:", ignoreCase = true)) return parseGeoUri(t)
+    val pair = Regex("""(-?\d{1,2}\.\d+)\s*[,;]\s*(-?\d{1,3}\.\d+)""").find(t)
+    if (pair != null) {
+        val a = pair.groupValues[1].toDoubleOrNull()
+        val b = pair.groupValues[2].toDoubleOrNull()
+        if (a != null && b != null) {
+            if (a in -90.0..90.0 && b in -180.0..180.0) return ParsedCoordinate(a, b, "from shared text")
+            if (b in -90.0..90.0 && a in -180.0..180.0) return ParsedCoordinate(b, a, "from shared text")
+        }
+    }
+    return Coordinates.parse(t)
 }
 
 private data class RasterPreview(
@@ -1675,20 +1898,33 @@ private fun FormatChip(label: String, selected: Boolean, onClick: () -> Unit) {
 }
 
 @Composable
-private fun ScaleBar(lat: Double, zoom: Double, modifier: Modifier = Modifier) {
+private fun ScaleBar(lat: Double, zoom: Double, units: UnitSystem = UnitSystem.METRIC, modifier: Modifier = Modifier) {
     // metres per dp (MapLibre world = 512 dp at zoom 0)
     val mPerDp = 78271.517 * cos(Math.toRadians(lat.coerceIn(-85.0, 85.0))) / 2.0.pow(zoom)
-    val raw = mPerDp * 88.0
-    val nice = niceDistance(raw)
-    val barDp = (nice / mPerDp).coerceIn(18.0, 140.0)
+    val rawM = mPerDp * 88.0
+    val barMeters: Double
+    val label: String
+    if (units == UnitSystem.METRIC) {
+        val nice = niceDistance(rawM)
+        barMeters = nice
+        label = if (nice >= 1000) String.format(Locale.US, "%s km", fmt(nice / 1000)) else String.format(Locale.US, "%s m", fmt(nice))
+    } else {
+        val rawFt = rawM / 0.3048
+        if (rawFt >= 5280.0) {
+            val niceMi = niceDistance(rawFt / 5280.0)
+            barMeters = niceMi * 1609.344
+            label = String.format(Locale.US, "%s mi", fmt(niceMi))
+        } else {
+            val niceFt = niceDistance(rawFt)
+            barMeters = niceFt * 0.3048
+            label = String.format(Locale.US, "%s ft", fmt(niceFt))
+        }
+    }
+    val barDp = (barMeters / mPerDp).coerceIn(18.0, 140.0)
     Column(modifier) {
         Box(Modifier.width(barDp.dp).height(2.dp).background(Sand))
         Spacer(Modifier.height(3.dp))
-        Text(
-            if (nice >= 1000) "${fmt(nice / 1000)} km" else "${fmt(nice)} m",
-            color = Sand,
-            fontSize = 11.sp
-        )
+        Text(label, color = Sand, fontSize = 11.sp)
     }
 }
 
@@ -1870,7 +2106,12 @@ private fun ToolsSheet(
     onFocusShape: (ShapeEntry) -> Unit,
     onDeleteShape: (ShapeEntry) -> Unit,
     onExportProject: () -> Unit,
-    onImportProject: () -> Unit
+    onImportProject: () -> Unit,
+    units: UnitSystem,
+    onUnits: (UnitSystem) -> Unit,
+    onExportGpx: () -> Unit,
+    onExportKml: () -> Unit,
+    onImportFile: () -> Unit
 ) {
     var custom by remember { mutableStateOf("") }
     var crsInput by remember { mutableStateOf(customCrs ?: "") }
@@ -1993,9 +2234,9 @@ private fun ToolsSheet(
             val dist = measureDistance(sh.pts)
             val area = measureArea(sh.pts)
             val metric = if (sh.kind == "Polygon")
-                String.format(Locale.US, "%.3f km² · %.2f km perimeter", area / 1e6, dist / 1000.0)
+                formatArea(area, units) + " · " + formatDistance(dist, units) + " perimeter"
             else
-                String.format(Locale.US, "%.2f km route", dist / 1000.0)
+                formatDistance(dist, units) + " route"
             Surface(
                 onClick = { onFocusShape(sh) },
                 color = Ink3,
@@ -2023,7 +2264,7 @@ private fun ToolsSheet(
                     Column(Modifier.weight(1f)) {
                         Text("GPS track", color = Sand, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                         Text(
-                            "${trackPts.size} points · " + String.format(Locale.US, "%.2f km", measureDistance(trackPts) / 1000.0),
+                            "${trackPts.size} points · " + formatDistance(measureDistance(trackPts), units),
                             color = SandDim,
                             fontSize = 11.sp
                         )
@@ -2056,6 +2297,18 @@ private fun ToolsSheet(
                 FormatChip(f.label, f == coordFormat, onClick = { onFormat(f) })
             }
             if (customCrs != null) FormatChip(customCrs, coordFormat == CoordFormat.EPSG, onClick = { onFormat(CoordFormat.EPSG) })
+        }
+        Spacer(Modifier.height(6.dp))
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("Units", color = SandDim, fontSize = 11.sp)
+            UnitSystem.entries.forEach { u ->
+                FormatChip(u.label, u == units, onClick = { onUnits(u) })
+            }
+            Text(
+                if (units == UnitSystem.METRIC) "m · km · km²" else "ft · mi · ac",
+                color = SandDim,
+                fontSize = 11.sp
+            )
         }
         Spacer(Modifier.height(8.dp))
         OutlinedTextField(
@@ -2138,6 +2391,11 @@ private fun ToolsSheet(
                 FieldButton("Export track CSV", "Download/OsHeN-GeoLab", SandDim, onExportTrack, Modifier.weight(1f))
             }
             FieldButton("Export DXF (vectors + field data)", "AutoCAD R12 · WGS84 degrees · Download/OsHeN-GeoLab", SandDim, onExportDxf, Modifier.fillMaxWidth())
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FieldButton("Export GPX", "GPS Exchange 1.1", SandDim, onExportGpx, Modifier.weight(1f))
+                FieldButton("Export KML", "Google Earth 2.2", SandDim, onExportKml, Modifier.weight(1f))
+            }
+            FieldButton("Import GPX / KML", "file picker — or share a geo:/GPX/KML file to GeoLab", SandDim, onImportFile, Modifier.fillMaxWidth())
             FieldButton("Map report (PDF + PNG)", "Map snapshot + layers & field summary · Download/OsHeN-GeoLab", Amber, onReport, Modifier.fillMaxWidth())
         }
         Spacer(Modifier.height(6.dp))

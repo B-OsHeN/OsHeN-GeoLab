@@ -66,6 +66,7 @@ data class ProjectData(
     val customCrs: String? = null,
     val gridMode: String = "OFF",
     val worldBaseOn: Boolean = true,
+    val units: String = "METRIC",
     val wpCounter: Int = 1,
     val nextLayerId: Int = 1,
     val shapeCounter: Int = 1,
@@ -88,6 +89,7 @@ data class ProjectData(
         root.put("customCrs", customCrs ?: JSONObject.NULL)
         root.put("gridMode", gridMode)
         root.put("worldBaseOn", worldBaseOn)
+        root.put("units", units)
         root.put("wpCounter", wpCounter)
         root.put("nextLayerId", nextLayerId)
         root.put("shapeCounter", shapeCounter)
@@ -220,6 +222,7 @@ data class ProjectData(
                     customCrs = if (o.has("customCrs") && !o.isNull("customCrs")) o.optString("customCrs").takeIf { it.isNotBlank() } else null,
                     gridMode = o.optString("gridMode", "OFF"),
                     worldBaseOn = o.optBoolean("worldBaseOn", true),
+                    units = o.optString("units", "METRIC"),
                     wpCounter = o.optInt("wpCounter", (waypoints.maxOfOrNull { it.id } ?: 0) + 1),
                     nextLayerId = o.optInt("nextLayerId", layers.size + 1),
                     shapeCounter = o.optInt("shapeCounter", (shapes.maxOfOrNull { it.id } ?: 0) + 1),
