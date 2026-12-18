@@ -43,3 +43,20 @@ fun formatArea(squareMeters: Double, units: UnitSystem, decimals: Int = 3): Stri
         else String.format(Locale.US, "%.${decimals}f mi²", squareMeters / (METERS_PER_MILE * METERS_PER_MILE))
     }
 }
+
+/** Format a duration in milliseconds as h:mm:ss or m:ss. */
+fun formatDuration(ms: Long): String {
+    val totalSec = kotlin.math.max(0L, ms) / 1000L
+    val h = totalSec / 3600
+    val m = (totalSec / 60) % 60
+    val sec = totalSec % 60
+    return if (h > 0) String.format(Locale.US, "%d:%02d:%02d", h, m, sec)
+    else String.format(Locale.US, "%d:%02d", m, sec)
+}
+
+/** Format a speed in metres/second using the chosen unit system. */
+fun formatSpeed(mps: Double, units: UnitSystem): String {
+    if (!mps.isFinite() || mps < 0.0) return "—"
+    return if (units == UnitSystem.METRIC) String.format(Locale.US, "%.1f km/h", mps * 3.6)
+    else String.format(Locale.US, "%.1f mph", mps * 2.2369363)
+}

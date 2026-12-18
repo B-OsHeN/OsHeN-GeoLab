@@ -101,6 +101,8 @@ import com.oshen.geolab.project.ProjectLayer
 import com.oshen.geolab.project.ProjectRaster
 import com.oshen.geolab.project.ProjectShape
 import com.oshen.geolab.project.ProjectStore
+import com.oshen.geolab.track.TrackService
+import com.oshen.geolab.track.TrackState
 import com.oshen.geolab.project.ProjectWaypoint
 import com.oshen.geolab.spectral.SensorPreset
 import com.oshen.geolab.spectral.continuumRemovedMean
@@ -249,7 +251,6 @@ fun GeoLabApp() {
     val track = remember {
         mutableStateListOf<Pair<Double, Double>>().apply { restored?.track?.forEach { add(it) } }
     }
-    var tracking by remember { mutableStateOf(false) }
     var measuring by remember { mutableStateOf(false) }
     val measurePts = remember {
         mutableStateListOf<Pair<Double, Double>>().apply { restored?.measure?.forEach { add(it) } }
@@ -259,22 +260,16 @@ fun GeoLabApp() {
     val locManager = remember { context.getSystemService(Context.LOCATION_SERVICE) as LocationManager }
     val mbtiles = remember { MbtilesServer() }
     var afterGrant by remember { mutableStateOf<(() -> Unit)?>(null) }
-    val trackListener = remember {
-        object : LocationListener {
-            override fun onLocationChanged(location: Location) {
-                track.add(location.latitude to location.longitude)
-                mapRef.value?.let { pushFieldOverlays(it, waypoints, track, measurePts, shapes) }
-                openedFile = "GPS track · ${track.size} points"
-            }
-            override fun onStatusChanged(provider: String?, status: Int, extras: android.os.Bundle?) {}
-            override fun onProviderEnabled(provider: String) {}
-            override fun onProviderDisabled(provider: String) {}
-        }
-    }
+    var notifAfter by remember { mutableStateOf<(() -> Unit)?>(null) }
     val permLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         val action = afterGrant
         afterGrant = null
         if (granted) action?.invoke() else openedFile = "Location permission denied — use the map or allow Location in app settings"
+    }
+    val notifLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { _ ->
+        val action = notifAfter
+        notifAfter = null
+        action?.invoke()
     }
     fun withLocation(onOk: () -> Unit) {
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED) {
@@ -284,8 +279,23 @@ fun GeoLabApp() {
             permLauncher.launch(Manifest.permission.ACCESS_FINE_LOCATION)
         }
     }
+    val tracking = TrackState.active
+    val trackingPaused = TrackState.paused
+    val trackVersion = TrackState.version
+    val trackSegs: () -> List<List<Pair<Double, Double>>> = {
+        if (TrackState.segments.isNotEmpty()) TrackState.segmentLists() else emptyList()
+    }
     fun syncField() {
-        mapRef.value?.let { pushFieldOverlays(it, waypoints, track, measurePts, shapes) }
+        mapRef.value?.let { pushFieldOverlays(it, waypoints, track, measurePts, shapes, trackSegs()) }
+    }
+    // M7a: mirror the foreground recorder's points into the project track + map overlay
+    LaunchedEffect(trackVersion) {
+        if (TrackState.segments.isNotEmpty()) {
+            val pts = TrackState.flatPoints()
+            track.clear()
+            pts.forEach { track.add(it) }
+            syncField()
+        }
     }
     val captureWaypoint: () -> Unit = {
         withLocation {
@@ -300,26 +310,48 @@ fun GeoLabApp() {
             openedFile = String.format(Locale.US, "%s · %.5f°, %.5f°%s", name, lat, lon, if (loc == null) " (map centre — no GPS fix yet)" else "")
         }
     }
-    val toggleTrack: () -> Unit = {
-        if (tracking) {
-            try { locManager.removeUpdates(trackListener) } catch (_: Exception) {}
-            tracking = false
-            openedFile = "GPS track stopped · ${track.size} points"
-        } else {
-            withLocation {
-                try {
-                    track.clear()
-                    lastKnownLocation(locManager)?.let { track.add(it) }
-                    locManager.requestLocationUpdates(LocationManager.GPS_PROVIDER, 3000L, 2f, trackListener)
-                    tracking = true
-                    syncField()
-                    openedFile = "GPS track recording · waiting for fixes…"
-                } catch (t: Throwable) {
-                    track.add(camLat to camLon)
-                    syncField()
-                    openedFile = "Track point added at map centre (${track.size} points) — GPS unavailable: ${t.message ?: t.javaClass.simpleName}"
-                }
+    val startTrack: () -> Unit = {
+        withLocation {
+            val proceed: () -> Unit = {
+                TrackService.send(context, TrackService.ACTION_START)
+                openedFile = "Track recording started in background (foreground service) — waiting for GPS fixes…"
             }
+            if (android.os.Build.VERSION.SDK_INT >= 33 &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+            ) {
+                notifAfter = proceed
+                notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            } else {
+                proceed()
+            }
+        }
+    }
+    val pauseTrack: () -> Unit = {
+        TrackService.send(context, TrackService.ACTION_PAUSE)
+        openedFile = "Track paused — resume to start a new segment"
+    }
+    val resumeTrack: () -> Unit = {
+        TrackService.send(context, TrackService.ACTION_RESUME)
+        openedFile = "Track resumed — new segment started"
+    }
+    val stopTrack: () -> Unit = {
+        TrackService.send(context, TrackService.ACTION_STOP)
+        openedFile = "Track stopped · ${track.size} points · ${formatDistance(TrackState.distanceM, units)}"
+    }
+    val newTrackSegment: () -> Unit = {
+        if (TrackState.active) {
+            TrackState.newSegment()
+            openedFile = "New track segment started (${TrackState.segments.size})"
+        }
+    }
+    val clearTrack: () -> Unit = {
+        if (TrackState.active) {
+            openedFile = "Stop recording before clearing the track"
+        } else {
+            TrackState.clear()
+            track.clear()
+            syncField()
+            openedFile = "Track cleared"
         }
     }
     val clearField: () -> Unit = {
@@ -584,6 +616,7 @@ fun GeoLabApp() {
             parsed.tracks.forEach { t ->
                 if (t.pts.size >= 2) {
                     if (track.isEmpty()) {
+                        if (!TrackState.active) TrackState.clear()
                         track.clear()
                         t.pts.forEach { track.add(it) }
                     } else {
@@ -622,7 +655,6 @@ fun GeoLabApp() {
     }
     DisposableEffect(Unit) {
         onDispose {
-            if (tracking) try { locManager.removeUpdates(trackListener) } catch (_: Exception) {}
             mbtiles.stop()
         }
     }
@@ -668,6 +700,7 @@ fun GeoLabApp() {
         layers.clear()
         waypoints.clear(); data.waypoints.forEach { waypoints.add(it.toWaypoint()) }
         shapes.clear(); data.shapes.forEach { shapes.add(it.toShape()) }
+        if (!TrackState.active) TrackState.clear()
         track.clear(); data.track.forEach { track.add(it) }
         measurePts.clear(); data.measure.forEach { measurePts.add(it) }
         data.layers.forEach { layers.add(it.toLayerEntry()) }
@@ -981,7 +1014,7 @@ fun GeoLabApp() {
             "pca" -> runPca()
             "export" -> exportTif()
             "waypoint" -> captureWaypoint()
-            "track" -> toggleTrack()
+            "track" -> if (TrackState.active) stopTrack() else startTrack()
             "measure" -> {
                 measuring = !measuring
                 if (!measuring) syncField()
@@ -1137,6 +1170,16 @@ fun GeoLabApp() {
                     MiniChip("Copy", onClick = copyHud)
                     MiniChip("Share", onClick = shareHud)
                 }
+                if (tracking) {
+                    Spacer(Modifier.height(6.dp))
+                    StatusChip(recordingHudLine(units))
+                    Spacer(Modifier.height(4.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        MiniChip(if (trackingPaused) "Resume" else "Pause", onClick = { if (trackingPaused) resumeTrack() else pauseTrack() })
+                        MiniChip("New seg", onClick = newTrackSegment)
+                        MiniChip("Stop", onClick = stopTrack)
+                    }
+                }
             }
             ScaleBar(camLat, camZoom, units, Modifier.align(Alignment.BottomStart).padding(16.dp))
         }
@@ -1174,11 +1217,15 @@ fun GeoLabApp() {
                     onExport = exportTif,
                     wpCount = waypoints.size,
                     trackCount = track.size,
-                    tracking = tracking,
                     measuring = measuring,
                     measureCount = measurePts.size,
                     onWaypoint = captureWaypoint,
-                    onTrack = toggleTrack,
+                    onTrackStart = startTrack,
+                    onTrackPause = pauseTrack,
+                    onTrackResume = resumeTrack,
+                    onTrackStop = stopTrack,
+                    onTrackNewSeg = newTrackSegment,
+                    onTrackClear = clearTrack,
                     onMeasureToggle = {
                         measuring = !measuring
                         if (!measuring) syncField()
@@ -1311,6 +1358,32 @@ private fun displayName(context: Context, uri: Uri): String {
     } catch (_: Exception) {
     }
     return name
+}
+
+@Composable
+private fun TrackStat(label: String, value: String, modifier: Modifier = Modifier) {
+    Column(modifier) {
+        Text(label.uppercase(Locale.US), color = SandDim, fontSize = 9.sp, fontWeight = FontWeight.SemiBold)
+        Text(value, color = Sand, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+    }
+}
+
+private fun recordingHudLine(units: UnitSystem): String {
+    val el = TrackState.elapsedMs(TrackState.clockMs)
+    val parts = mutableListOf(
+        if (TrackState.paused) "Track PAUSED" else "Track REC",
+        formatDuration(el),
+        formatDistance(TrackState.distanceM, units),
+        formatSpeed(TrackState.speedMps, units)
+    )
+    if (TrackState.elevation.isFinite()) {
+        parts.add(
+            if (units == UnitSystem.IMPERIAL) String.format(Locale.US, "%.0f ft", TrackState.elevation / 0.3048)
+            else String.format(Locale.US, "%.0f m", TrackState.elevation)
+        )
+    }
+    if (TrackState.segments.size > 1) parts.add("seg ${TrackState.segments.size}")
+    return parts.joinToString(" · ")
 }
 
 private fun parseGeoUri(raw: String): ParsedCoordinate? {
@@ -2074,11 +2147,15 @@ private fun ToolsSheet(
     onExport: () -> Unit,
     wpCount: Int,
     trackCount: Int,
-    tracking: Boolean,
     measuring: Boolean,
     measureCount: Int,
     onWaypoint: () -> Unit,
-    onTrack: () -> Unit,
+    onTrackStart: () -> Unit,
+    onTrackPause: () -> Unit,
+    onTrackResume: () -> Unit,
+    onTrackStop: () -> Unit,
+    onTrackNewSeg: () -> Unit,
+    onTrackClear: () -> Unit,
     onMeasureToggle: () -> Unit,
     onMeasureClear: () -> Unit,
     onExportWaypoints: () -> Unit,
@@ -2377,9 +2454,66 @@ private fun ToolsSheet(
             modifier = Modifier.padding(top = 4.dp, bottom = 6.dp)
         )
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            val recActive = TrackState.active
+            val recPaused = TrackState.paused
+            val recSegs = TrackState.segments.size.coerceAtLeast(if (recActive) 1 else 0)
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 FieldButton("Waypoint (GPS)", "captured: $wpCount", Amber, onWaypoint, Modifier.weight(1f))
-                FieldButton(if (tracking) "Stop track" else "Record track", "points: $trackCount", if (tracking) Clay else Amber, onTrack, Modifier.weight(1f))
+                if (!recActive) {
+                    FieldButton("Record track", "background FGS · $trackCount pts", Amber, onTrackStart, Modifier.weight(1f))
+                } else {
+                    FieldButton(if (recPaused) "Resume" else "Pause", if (recPaused) "paused" else "split segment", if (recPaused) Amber else Clay, { if (recPaused) onTrackResume() else onTrackPause() }, Modifier.weight(1f))
+                }
+            }
+            if (recActive || trackCount > 0) {
+                val now = if (recActive) TrackState.clockMs else System.currentTimeMillis()
+                val el = if (recActive) TrackState.elapsedMs(now) else TrackState.activeMs
+                val distM = TrackState.distanceM
+                val speed = TrackState.speedMps
+                val ele = TrackState.elevation
+                val acc = TrackState.accuracy
+                Surface(color = Ink3, shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(11.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Box(Modifier.size(8.dp).clip(CircleShape).background(if (recActive && !recPaused) Clay else SandDim))
+                            Text(
+                                when {
+                                    !recActive -> "TRACK RECORDER · STOPPED (saved)"
+                                    recPaused -> "TRACK RECORDER · PAUSED"
+                                    else -> "TRACK RECORDER · RECORDING IN BACKGROUND"
+                                },
+                                color = if (recActive && !recPaused) Clay else Sand,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            TrackStat("Time", formatDuration(if (recActive) el else if (TrackState.activeMs > 0) TrackState.activeMs else 0L), Modifier.weight(1f))
+                            TrackStat("Distance", formatDistance(distM, units), Modifier.weight(1f))
+                            TrackStat("Speed", formatSpeed(speed, units), Modifier.weight(1f))
+                        }
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            TrackStat("Elevation", if (ele.isFinite()) (if (units == UnitSystem.IMPERIAL) String.format(Locale.US, "%.0f ft", ele / 0.3048) else String.format(Locale.US, "%.0f m", ele)) else "—", Modifier.weight(1f))
+                            TrackStat("Ascent", if (units == UnitSystem.IMPERIAL) String.format(Locale.US, "%.0f ft", TrackState.ascentM / 0.3048) else String.format(Locale.US, "%.0f m", TrackState.ascentM), Modifier.weight(1f))
+                            TrackStat("Accuracy", if (acc.isFinite()) String.format(Locale.US, "±%.0f m", acc) else "—", Modifier.weight(1f))
+                        }
+                        Text(
+                            "${TrackState.fixCount} fixes · $recSegs segment${if (recSegs == 1) "" else "s"} · saved track $trackCount pts",
+                            color = SandDim,
+                            fontSize = 11.sp
+                        )
+                        if (recActive) {
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                FieldButton("New segment", "split line", SandDim, onTrackNewSeg, Modifier.weight(1f))
+                                FieldButton("Stop & keep", "saved to project", Clay, onTrackStop, Modifier.weight(1f))
+                            }
+                        } else {
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                FieldButton("Clear track", "discard saved line", SandDim, onTrackClear, Modifier.weight(1f))
+                            }
+                        }
+                    }
+                }
             }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 FieldButton(if (measuring) "Measure: ON" else "Measure", "points: $measureCount", if (measuring) Clay else Amber, onMeasureToggle, Modifier.weight(1f))
@@ -2998,7 +3132,8 @@ private fun pushFieldOverlays(
     waypoints: List<Waypoint>,
     track: List<Pair<Double, Double>>,
     measurePts: List<Pair<Double, Double>>,
-    shapes: List<ShapeEntry> = emptyList()
+    shapes: List<ShapeEntry> = emptyList(),
+    trackSegments: List<List<Pair<Double, Double>>> = emptyList()
 ) {
     val style = map.style ?: return
     try {
@@ -3014,7 +3149,18 @@ private fun pushFieldOverlays(
         style.getSourceAs<GeoJsonSource>("field_wp")?.setGeoJson(JSONObject().put("type", "FeatureCollection").put("features", wpFeatures).toString())
 
         val trackFeatures = JSONArray()
-        if (track.size >= 2) {
+        if (trackSegments.isNotEmpty()) {
+            trackSegments.forEach { seg ->
+                if (seg.size >= 2) {
+                    val coords = JSONArray()
+                    seg.forEach { coords.put(JSONArray().put(it.second).put(it.first)) }
+                    trackFeatures.put(
+                        JSONObject().put("type", "Feature").put("properties", JSONObject())
+                            .put("geometry", JSONObject().put("type", "LineString").put("coordinates", coords))
+                    )
+                }
+            }
+        } else if (track.size >= 2) {
             val coords = JSONArray()
             track.forEach { coords.put(JSONArray().put(it.second).put(it.first)) }
             val f = JSONObject().put("type", "Feature").put("properties", JSONObject())
