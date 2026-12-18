@@ -43,6 +43,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -55,14 +56,17 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -70,6 +74,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -84,6 +89,12 @@ import com.oshen.geolab.crs.CoordFormat
 import com.oshen.geolab.crs.Coordinates
 import com.oshen.geolab.export.DxfExporter
 import com.oshen.geolab.nativebridge.GdalBridge
+import com.oshen.geolab.project.ProjectData
+import com.oshen.geolab.project.ProjectLayer
+import com.oshen.geolab.project.ProjectRaster
+import com.oshen.geolab.project.ProjectShape
+import com.oshen.geolab.project.ProjectStore
+import com.oshen.geolab.project.ProjectWaypoint
 import com.oshen.geolab.spectral.SensorPreset
 import com.oshen.geolab.spectral.continuumRemovedMean
 import com.oshen.geolab.spectral.formatHits
@@ -98,8 +109,12 @@ import com.oshen.geolab.ui.theme.Moss
 import com.oshen.geolab.ui.theme.Sand
 import com.oshen.geolab.ui.theme.SandDim
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import org.maplibre.android.style.expressions.Expression
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import org.maplibre.android.camera.CameraUpdateFactory
 import org.maplibre.android.geometry.LatLng
@@ -114,6 +129,7 @@ import org.maplibre.android.style.layers.PropertyFactory.circleRadius
 import org.maplibre.android.style.layers.PropertyFactory.circleStrokeColor
 import org.maplibre.android.style.layers.PropertyFactory.circleStrokeWidth
 import org.maplibre.android.style.layers.PropertyFactory.fillColor
+import org.maplibre.android.style.layers.PropertyFactory.fillOpacity
 import org.maplibre.android.style.layers.PropertyFactory.lineColor
 import org.maplibre.android.style.layers.PropertyFactory.lineWidth
 import org.maplibre.android.style.layers.PropertyFactory.rasterOpacity
@@ -134,7 +150,27 @@ enum class Tab(val label: String) {
     AI("AI")
 }
 
-private data class Waypoint(val id: Int, val name: String, val lat: Double, val lon: Double, val time: String)
+private val WP_COLORS = listOf("#F2E9DA", "#E8A33D", "#3FB8AF", "#D9694F", "#5B9BD5", "#7FA65A")
+private val SHAPE_COLORS = listOf("#3FB8AF", "#E8A33D", "#D9694F", "#5B9BD5")
+
+private data class Waypoint(
+    val id: Int,
+    val name: String,
+    val lat: Double,
+    val lon: Double,
+    val time: String,
+    val notes: String = "",
+    val color: String = WP_COLORS[0]
+)
+
+private data class ShapeEntry(
+    val id: Int,
+    val name: String,
+    val kind: String,
+    val pts: List<Pair<Double, Double>>,
+    val color: String,
+    val time: String
+)
 
 private data class LayerEntry(
     val id: String,
@@ -144,7 +180,8 @@ private data class LayerEntry(
     val color: Color,
     val layerIds: List<String>,
     val visible: Boolean = true,
-    val geojson: String? = null
+    val geojson: String? = null,
+    val raster: RasterPreview? = null
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -159,35 +196,55 @@ fun GeoLabApp() {
     val mapRef = remember { mutableStateOf<MapLibreMap?>(null) }
     val scope = rememberCoroutineScope()
 
+    val restored = remember { ProjectStore.loadAutosave(context) }
+
     var status by remember { mutableStateOf("Drag to pan the world · tap the map for coordinates") }
     var openedFile by remember { mutableStateOf<String?>(null) }
-    var camLat by remember { mutableStateOf(20.0) }
-    var camZoom by remember { mutableStateOf(1.4) }
+    var camLat by remember { mutableStateOf(restored?.camLat ?: 20.0) }
+    var camLon by remember { mutableStateOf(restored?.camLon ?: 0.0) }
+    var camZoom by remember { mutableStateOf(restored?.camZoom ?: 1.4) }
 
-    // M6a: coordinates HUD, grid overlay, bundled world outline
+    // M6a: coordinates HUD, grid overlay, bundled world outline (persisted in the project)
     val worldLand = remember { readAsset(context, "ne_110m_countries_compact.geojson") }
     val worldCoast = remember { readAsset(context, "ne_110m_coastline_compact.geojson") }
-    var coordFormat by remember { mutableStateOf(CoordFormat.DD) }
-    var customCrs by remember { mutableStateOf<String?>(null) }
-    var gridMode by remember { mutableStateOf(GridMode.OFF) }
-    var worldBaseOn by remember { mutableStateOf(true) }
-    var lastTap by remember { mutableStateOf<Pair<Double, Double>?>(null) }
+    var coordFormat by remember {
+        mutableStateOf(runCatching { CoordFormat.valueOf(restored?.coordFormat ?: "DD") }.getOrDefault(CoordFormat.DD))
+    }
+    var customCrs by remember { mutableStateOf(restored?.customCrs) }
+    var gridMode by remember {
+        mutableStateOf(runCatching { GridMode.valueOf(restored?.gridMode ?: "OFF") }.getOrDefault(GridMode.OFF))
+    }
+    var worldBaseOn by remember { mutableStateOf(restored?.worldBaseOn ?: true) }
+    var lastTap by remember { mutableStateOf(restored?.lastTap) }
     var gotoText by remember { mutableStateOf("") }
     val hudLine: String = lastTap?.let {
         Coordinates.format(it.first, it.second, coordFormat, customCrs)
     } ?: "Tap the map for coordinates"
 
-    val layers = remember { mutableStateListOf<LayerEntry>() }
-    var nextLayerId by remember { mutableStateOf(1) }
+    val layers = remember {
+        mutableStateListOf<LayerEntry>().apply { restored?.layers?.forEach { add(it.toLayerEntry()) } }
+    }
+    var nextLayerId by remember { mutableStateOf(restored?.nextLayerId ?: 1) }
 
-    // M4 field tools: waypoints, GPS track, distance/area measurement
-    val waypoints = remember { mutableStateListOf<Waypoint>() }
-    var wpCounter by remember { mutableStateOf(1) }
-    val track = remember { mutableStateListOf<Pair<Double, Double>>() }
+    // M4/M6b field tools: waypoints (with notes/colour), saved shapes, GPS track, distance/area measurement
+    val waypoints = remember {
+        mutableStateListOf<Waypoint>().apply { restored?.waypoints?.forEach { add(it.toWaypoint()) } }
+    }
+    var wpCounter by remember { mutableStateOf(restored?.wpCounter ?: 1) }
+    val shapes = remember {
+        mutableStateListOf<ShapeEntry>().apply { restored?.shapes?.forEach { add(it.toShape()) } }
+    }
+    var shapeCounter by remember { mutableStateOf(restored?.shapeCounter ?: 1) }
+    val track = remember {
+        mutableStateListOf<Pair<Double, Double>>().apply { restored?.track?.forEach { add(it) } }
+    }
     var tracking by remember { mutableStateOf(false) }
     var measuring by remember { mutableStateOf(false) }
-    val measurePts = remember { mutableStateListOf<Pair<Double, Double>>() }
-    var camLon by remember { mutableStateOf(0.0) }
+    val measurePts = remember {
+        mutableStateListOf<Pair<Double, Double>>().apply { restored?.measure?.forEach { add(it) } }
+    }
+    var lastSaved by remember { mutableStateOf(restored?.savedAt?.takeIf { it.isNotEmpty() }) }
+    var editingWp by remember { mutableStateOf<Waypoint?>(null) }
     val locManager = remember { context.getSystemService(Context.LOCATION_SERVICE) as LocationManager }
     val mbtiles = remember { MbtilesServer() }
     var afterGrant by remember { mutableStateOf<(() -> Unit)?>(null) }
@@ -195,7 +252,7 @@ fun GeoLabApp() {
         object : LocationListener {
             override fun onLocationChanged(location: Location) {
                 track.add(location.latitude to location.longitude)
-                mapRef.value?.let { pushFieldOverlays(it, waypoints, track, measurePts) }
+                mapRef.value?.let { pushFieldOverlays(it, waypoints, track, measurePts, shapes) }
                 openedFile = "GPS track · ${track.size} points"
             }
             override fun onStatusChanged(provider: String?, status: Int, extras: android.os.Bundle?) {}
@@ -217,7 +274,7 @@ fun GeoLabApp() {
         }
     }
     fun syncField() {
-        mapRef.value?.let { pushFieldOverlays(it, waypoints, track, measurePts) }
+        mapRef.value?.let { pushFieldOverlays(it, waypoints, track, measurePts, shapes) }
     }
     val captureWaypoint: () -> Unit = {
         withLocation {
@@ -259,6 +316,63 @@ fun GeoLabApp() {
         measuring = false
         syncField()
         openedFile = "Measurement cleared"
+    }
+    val saveShape: () -> Unit = {
+        if (measurePts.size < 2) {
+            openedFile = "Add at least 2 points in Measure mode, then save as shape"
+        } else {
+            val id = shapeCounter++
+            val kind = if (measurePts.size >= 3) "Polygon" else "Route"
+            val time = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date())
+            val name = String.format(Locale.US, "Shape%02d", id)
+            val color = SHAPE_COLORS[(id - 1).mod(SHAPE_COLORS.size)]
+            shapes.add(ShapeEntry(id, name, kind, measurePts.toList(), color, time))
+            val n = measurePts.size
+            measurePts.clear()
+            measuring = false
+            syncField()
+            openedFile = "Saved $name · $kind · $n points (persisted in project)"
+        }
+    }
+    val focusLatLon: (Double, Double, Double) -> Unit = { lat, lon, minZoom ->
+        lastTap = lat to lon
+        val z = if (camZoom < minZoom) minZoom else camZoom
+        mapRef.value?.animateCamera(CameraUpdateFactory.newLatLngZoom(LatLng(lat, lon), z))
+    }
+    val focusShape: (ShapeEntry) -> Unit = { sh ->
+        val map = mapRef.value
+        if (map != null && sh.pts.isNotEmpty()) {
+            try {
+                val lat0 = sh.pts.minOf { it.first }
+                val lat1 = sh.pts.maxOf { it.first }
+                val lon0 = sh.pts.minOf { it.second }
+                val lon1 = sh.pts.maxOf { it.second }
+                if (lat1 - lat0 < 1e-6 && lon1 - lon0 < 1e-6) {
+                    map.animateCamera(CameraUpdateFactory.newLatLngZoom(LatLng(lat0, lon0), 14.0))
+                } else {
+                    val b = LatLngBounds.Builder().include(LatLng(lat0, lon0)).include(LatLng(lat1, lon1)).build()
+                    map.animateCamera(CameraUpdateFactory.newLatLngBounds(b, 140))
+                }
+                lastTap = sh.pts.first()
+            } catch (_: Exception) {
+            }
+        }
+    }
+    val deleteShape: (ShapeEntry) -> Unit = { sh ->
+        shapes.removeAll { it.id == sh.id }
+        syncField()
+        openedFile = "Deleted ${sh.name}"
+    }
+    val updateWp: (Waypoint) -> Unit = { w ->
+        val i = waypoints.indexOfFirst { it.id == w.id }
+        if (i >= 0) waypoints[i] = w
+        syncField()
+        openedFile = "Updated ${w.name}"
+    }
+    val deleteWp: (Waypoint) -> Unit = { w ->
+        waypoints.removeAll { it.id == w.id }
+        syncField()
+        openedFile = "Deleted ${w.name}"
     }
     val copyHud: () -> Unit = {
         try {
@@ -321,8 +435,12 @@ fun GeoLabApp() {
         if (waypoints.isEmpty()) openedFile = "No waypoints yet — capture one first"
         else scope.launch {
             openedFile = withContext(Dispatchers.IO) {
-                val sb = StringBuilder("name,latitude,longitude,time_utc_ish\n")
-                waypoints.forEach { sb.append("${it.name},${it.lat},${it.lon},${it.time}\n") }
+                val sb = StringBuilder("name,latitude,longitude,time,color,notes\n")
+                waypoints.forEach { w ->
+                    val notes = "\"" + w.notes.replace("\"", "\"\"") + "\""
+                    val name = "\"" + w.name.replace("\"", "\"\"") + "\""
+                    sb.append("$name,${w.lat},${w.lon},${w.time},${w.color},$notes\n")
+                }
                 writeCsvToDownloads(context, "geolab_waypoints.csv", sb.toString())
             }
         }
@@ -399,6 +517,116 @@ fun GeoLabApp() {
     var lastTitle by remember { mutableStateOf("Band 1") }
     val aiLog = remember { mutableStateListOf<String>() }
 
+    // M6b: project bundle (versioned JSON + attachments in app files, SAF export/import, debounced autosave)
+    val projectSnapshot: () -> ProjectData = {
+        ProjectData(
+            camLat = camLat,
+            camLon = camLon,
+            camZoom = camZoom,
+            coordFormat = coordFormat.name,
+            customCrs = customCrs,
+            gridMode = gridMode.name,
+            worldBaseOn = worldBaseOn,
+            wpCounter = wpCounter,
+            nextLayerId = nextLayerId,
+            shapeCounter = shapeCounter,
+            waypoints = waypoints.map { it.toProject() },
+            shapes = shapes.map { it.toProject() },
+            track = track.toList(),
+            measure = measurePts.toList(),
+            lastTap = lastTap,
+            layers = layers.map { it.toProject() }
+        )
+    }
+    val applyProject: (ProjectData) -> Unit = { data ->
+        val map = mapRef.value
+        val st = map?.style
+        layers.forEach { entry ->
+            if (st != null) {
+                entry.layerIds.forEach { lid -> st.getLayer(lid)?.let { l -> st.removeLayer(l) } }
+                st.getSource(entry.id)?.let { src -> st.removeSource(src) }
+            }
+        }
+        layers.clear()
+        waypoints.clear(); data.waypoints.forEach { waypoints.add(it.toWaypoint()) }
+        shapes.clear(); data.shapes.forEach { shapes.add(it.toShape()) }
+        track.clear(); data.track.forEach { track.add(it) }
+        measurePts.clear(); data.measure.forEach { measurePts.add(it) }
+        data.layers.forEach { layers.add(it.toLayerEntry()) }
+        wpCounter = maxOf(data.wpCounter, (waypoints.maxOfOrNull { it.id } ?: 0) + 1)
+        shapeCounter = maxOf(data.shapeCounter, (shapes.maxOfOrNull { it.id } ?: 0) + 1)
+        nextLayerId = maxOf(data.nextLayerId, layers.size + 1)
+        coordFormat = runCatching { CoordFormat.valueOf(data.coordFormat) }.getOrDefault(CoordFormat.DD)
+        customCrs = data.customCrs
+        gridMode = runCatching { GridMode.valueOf(data.gridMode) }.getOrDefault(GridMode.OFF)
+        worldBaseOn = data.worldBaseOn
+        lastTap = data.lastTap
+        camLat = data.camLat
+        camLon = data.camLon
+        camZoom = data.camZoom
+        if (map != null) {
+            try {
+                listOf("world_fill", "world_line").forEach { lid ->
+                    st?.getLayer(lid)?.setProperties(visibility(if (data.worldBaseOn) "visible" else "none"))
+                }
+            } catch (_: Exception) {
+            }
+            restoreLayersOnMap(map, data.layers, fit = false)
+            map.moveCamera(CameraUpdateFactory.newLatLngZoom(LatLng(data.camLat, data.camLon), data.camZoom))
+        }
+        val ras = data.layers.firstOrNull { it.raster != null && File(it.raster.pngPath).exists() }
+        if (ras?.raster != null) {
+            activeRasterPath = ras.raster.sourcePath
+            activeRasterName = ras.raster.name.ifEmpty { ras.name }
+            activeRasterLayerId = ras.id
+        } else {
+            activeRasterPath = null
+            activeRasterName = ""
+            activeRasterLayerId = null
+        }
+        syncField()
+    }
+    val exportProjectLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+        if (uri != null) {
+            scope.launch {
+                val data = projectSnapshot()
+                openedFile = withContext(Dispatchers.IO) {
+                    val err = ProjectStore.writeToUri(context, uri, data.toJson())
+                    if (err == null) {
+                        "Project exported · ${data.layers.size} layer(s), ${data.waypoints.size} waypoint(s), ${data.shapes.size} shape(s), ${data.track.size} track pts"
+                    } else {
+                        "Project export failed: $err"
+                    }
+                }
+            }
+        }
+    }
+    val importProjectLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            scope.launch {
+                openedFile = withContext(Dispatchers.IO) {
+                    val text = ProjectStore.readFromUri(context, uri)
+                    val data = text?.let { ProjectData.fromJson(it) }
+                    if (data == null) {
+                        "Not a GeoLab project — expected ${ProjectStore.FILE_NAME} (format version 1)"
+                    } else {
+                        val imported = ProjectStore.importAttachments(context, data)
+                        withContext(Dispatchers.Main) { applyProject(imported) }
+                        "Project opened · ${imported.layers.size} layer(s), ${imported.waypoints.size} waypoint(s), ${imported.shapes.size} shape(s)"
+                    }
+                }
+            }
+        }
+    }
+    LaunchedEffect(Unit) {
+        snapshotFlow { projectSnapshot() }
+            .collectLatest { data ->
+                delay(1200)
+                val ok = withContext(Dispatchers.IO) { ProjectStore.saveAutosave(context, data) }
+                if (ok) lastSaved = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
+            }
+    }
+
     val analyze: (String, String) -> Unit = { formula, title ->
         val src = activeRasterPath
         val targetId = activeRasterLayerId
@@ -416,7 +644,7 @@ fun GeoLabApp() {
                         replaceRasterOverlay(map, targetId, r)
                         val i = layers.indexOfFirst { it.id == targetId }
                         if (i >= 0) {
-                            layers[i] = layers[i].copy(sub = "GeoTIFF · preview: $title · ${r.width} × ${r.height} px")
+                            layers[i] = layers[i].copy(sub = "GeoTIFF · preview: $title · ${r.width} × ${r.height} px", raster = r)
                         }
                     }
                 }
@@ -454,7 +682,7 @@ fun GeoLabApp() {
                         replaceRasterOverlay(map, targetId, r)
                         val i = layers.indexOfFirst { it.id == targetId }
                         if (i >= 0) {
-                            layers[i] = layers[i].copy(sub = "GeoTIFF · preview: PCA composite · ${r.width} × ${r.height} px")
+                            layers[i] = layers[i].copy(sub = "GeoTIFF · preview: PCA composite · ${r.width} × ${r.height} px", raster = r)
                         }
                     }
                 }
@@ -501,7 +729,8 @@ fun GeoLabApp() {
                             kind = "Raster",
                             sub = "GDAL · ${result.raster.width} × ${result.raster.height} px · ${result.raster.bands} band${if (result.raster.bands == 1) "" else "s"}",
                             color = Moss,
-                            layerIds = listOf("${id}_layer")
+                            layerIds = listOf("${id}_layer"),
+                            raster = result.raster
                         )
                     )
                     if (map != null) addRasterOverlay(map, id, result.raster)
@@ -654,8 +883,28 @@ fun GeoLabApp() {
                 onReady = { map ->
                     mapRef.value = map
                     addWorldBase(map, worldLand, worldCoast)
+                    if (!worldBaseOn) {
+                        try {
+                            listOf("world_fill", "world_line").forEach { lid ->
+                                map.style?.getLayer(lid)?.setProperties(visibility("none"))
+                            }
+                        } catch (_: Exception) {
+                        }
+                    }
                     ensureFieldLayers(map)
-                    pushFieldOverlays(map, waypoints, track, measurePts)
+                    if (restored != null) {
+                        if (restored.layers.isNotEmpty()) {
+                            restoreLayersOnMap(map, restored.layers, fit = false)
+                            val ras = restored.layers.firstOrNull { it.raster != null && File(it.raster.pngPath).exists() }
+                            if (ras?.raster != null) {
+                                activeRasterPath = ras.raster.sourcePath
+                                activeRasterName = ras.raster.name.ifEmpty { ras.name }
+                                activeRasterLayerId = ras.id
+                            }
+                        }
+                        map.moveCamera(CameraUpdateFactory.newLatLngZoom(LatLng(restored.camLat, restored.camLon), restored.camZoom))
+                    }
+                    pushFieldOverlays(map, waypoints, track, measurePts, shapes)
                 },
                 onCamera = { lat, lon, zoom ->
                     camLat = lat
@@ -727,7 +976,9 @@ fun GeoLabApp() {
                     gridMode = gridMode,
                     onGridCycle = cycleGrid,
                     coordFormat = coordFormat,
-                    onFormatCycle = cycleFormat
+                    onFormatCycle = cycleFormat,
+                    onExportProject = { exportProjectLauncher.launch(ProjectStore.FILE_NAME) },
+                    onImportProject = { importProjectLauncher.launch(arrayOf("application/json", "text/plain", "*/*")) }
                 )
                 Tab.Tools -> ToolsSheet(
                     rasterLoaded = activeRasterPath != null,
@@ -762,11 +1013,96 @@ fun GeoLabApp() {
                     onGoto = goToCoordinate,
                     onFormat = { coordFormat = it },
                     onGrid = { gridMode = it },
-                    onApplyCrs = applyCrs
+                    onApplyCrs = applyCrs,
+                    lastSaved = lastSaved,
+                    savedWaypoints = waypoints.toList(),
+                    savedShapes = shapes.toList(),
+                    trackPts = track.toList(),
+                    onSaveShape = saveShape,
+                    onFocusWaypoint = { w -> focusLatLon(w.lat, w.lon, 12.0) },
+                    onEditWaypoint = { editingWp = it },
+                    onDeleteWaypoint = deleteWp,
+                    onFocusShape = focusShape,
+                    onDeleteShape = deleteShape,
+                    onExportProject = { exportProjectLauncher.launch(ProjectStore.FILE_NAME) },
+                    onImportProject = { importProjectLauncher.launch(arrayOf("application/json", "text/plain", "*/*")) }
                 )
                 Tab.AI -> AiSheet(aiLog = aiLog, onAsk = runAgent)
             }
         }
+    }
+
+    editingWp?.let { w ->
+        var name by remember(w.id) { mutableStateOf(w.name) }
+        var notes by remember(w.id) { mutableStateOf(w.notes) }
+        var color by remember(w.id) { mutableStateOf(w.color) }
+        AlertDialog(
+            onDismissRequest = { editingWp = null },
+            containerColor = Ink2,
+            titleContentColor = Sand,
+            textContentColor = Sand,
+            title = { Text("Edit waypoint", color = Sand, fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = name,
+                        onValueChange = { name = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true,
+                        label = { Text("Name", color = SandDim, fontSize = 11.sp) },
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = Amber,
+                            unfocusedBorderColor = Line,
+                            focusedTextColor = Sand,
+                            unfocusedTextColor = Sand,
+                            cursorColor = Amber
+                        )
+                    )
+                    OutlinedTextField(
+                        value = notes,
+                        onValueChange = { notes = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text("Field notes", color = SandDim, fontSize = 11.sp) },
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = Amber,
+                            unfocusedBorderColor = Line,
+                            focusedTextColor = Sand,
+                            unfocusedTextColor = Sand,
+                            cursorColor = Amber
+                        )
+                    )
+                    Text("Colour", color = SandDim, fontSize = 11.sp)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        WP_COLORS.forEach { hex ->
+                            val selected = hex.equals(color, ignoreCase = true)
+                            Box(
+                                Modifier.size(28.dp).clip(CircleShape).background(if (selected) Sand else Color.Transparent).clickable { color = hex },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Box(Modifier.size(if (selected) 19.dp else 22.dp).clip(CircleShape).background(parseHex(hex)))
+                            }
+                        }
+                    }
+                    Text(
+                        String.format(Locale.US, "%.6f°, %.6f° · %s", w.lat, w.lon, w.time),
+                        color = SandDim,
+                        fontSize = 11.sp
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    updateWp(w.copy(name = name.trim().ifEmpty { w.name }.take(40), notes = notes.take(500), color = color))
+                    editingWp = null
+                }) { Text("Save", color = Amber, fontWeight = FontWeight.SemiBold) }
+            },
+            dismissButton = {
+                Row {
+                    TextButton(onClick = { deleteWp(w); editingWp = null }) { Text("Delete", color = Clay) }
+                    TextButton(onClick = { editingWp = null }) { Text("Cancel", color = SandDim) }
+                }
+            }
+        )
     }
 }
 
@@ -1101,7 +1437,7 @@ private fun addBasemapLayer(map: MapLibreMap, port: Int) {
     }
 }
 
-private fun addVectorOverlay(map: MapLibreMap, id: String, geojson: String) {
+private fun addVectorOverlay(map: MapLibreMap, id: String, geojson: String, fit: Boolean = true) {
     val style = map.style ?: return
     try {
         val env = JSONObject(geojson)
@@ -1122,16 +1458,18 @@ private fun addVectorOverlay(map: MapLibreMap, id: String, geojson: String) {
                 circleStrokeWidth(1.5f)
             )
         )
-        val bounds = LatLngBounds.Builder()
-            .include(LatLng(bbox.getDouble(1), bbox.getDouble(0)))
-            .include(LatLng(bbox.getDouble(3), bbox.getDouble(2)))
-            .build()
-        map.animateCamera(CameraUpdateFactory.newLatLngBounds(bounds, 120))
+        if (fit) {
+            val bounds = LatLngBounds.Builder()
+                .include(LatLng(bbox.getDouble(1), bbox.getDouble(0)))
+                .include(LatLng(bbox.getDouble(3), bbox.getDouble(2)))
+                .build()
+            map.animateCamera(CameraUpdateFactory.newLatLngBounds(bounds, 120))
+        }
     } catch (_: Exception) {
     }
 }
 
-private fun addRasterOverlay(map: MapLibreMap, id: String, r: RasterPreview) {
+private fun addRasterOverlay(map: MapLibreMap, id: String, r: RasterPreview, fit: Boolean = true) {
     val style = map.style ?: return
     try {
         val bmp = BitmapFactory.decodeFile(r.pngPath) ?: return
@@ -1143,11 +1481,13 @@ private fun addRasterOverlay(map: MapLibreMap, id: String, r: RasterPreview) {
         )
         style.addSource(ImageSource(id, quad, bmp))
         style.addLayer(RasterLayer("${id}_layer", id).withProperties(rasterOpacity(0.85f)))
-        val bounds = LatLngBounds.Builder()
-            .include(LatLng(r.bounds[3], r.bounds[0]))
-            .include(LatLng(r.bounds[1], r.bounds[2]))
-            .build()
-        map.animateCamera(CameraUpdateFactory.newLatLngBounds(bounds, 80))
+        if (fit) {
+            val bounds = LatLngBounds.Builder()
+                .include(LatLng(r.bounds[3], r.bounds[0]))
+                .include(LatLng(r.bounds[1], r.bounds[2]))
+                .build()
+            map.animateCamera(CameraUpdateFactory.newLatLngBounds(bounds, 80))
+        }
     } catch (_: Exception) {
     }
 }
@@ -1398,7 +1738,9 @@ private fun LayersSheet(
     gridMode: GridMode,
     onGridCycle: () -> Unit,
     coordFormat: CoordFormat,
-    onFormatCycle: () -> Unit
+    onFormatCycle: () -> Unit,
+    onExportProject: () -> Unit,
+    onImportProject: () -> Unit
 ) {
     SheetScaffold(title = "Layers", subtitle = "Opened layers from any location on Earth · projected to WGS84") {
         Surface(
@@ -1431,6 +1773,10 @@ private fun LayersSheet(
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(vertical = 6.dp)) {
             MiniChip("Coords: ${coordFormat.label}", onClick = onFormatCycle)
             MiniChip("Grid: ${gridMode.label}", onClick = onGridCycle)
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(bottom = 6.dp)) {
+            MiniChip("Export project", onClick = onExportProject)
+            MiniChip("Open project", onClick = onImportProject)
         }
         if (layers.isEmpty()) {
             Text(
@@ -1512,10 +1858,23 @@ private fun ToolsSheet(
     onGoto: () -> Unit,
     onFormat: (CoordFormat) -> Unit,
     onGrid: (GridMode) -> Unit,
-    onApplyCrs: (String) -> Unit
+    onApplyCrs: (String) -> Unit,
+    lastSaved: String?,
+    savedWaypoints: List<Waypoint>,
+    savedShapes: List<ShapeEntry>,
+    trackPts: List<Pair<Double, Double>>,
+    onSaveShape: () -> Unit,
+    onFocusWaypoint: (Waypoint) -> Unit,
+    onEditWaypoint: (Waypoint) -> Unit,
+    onDeleteWaypoint: (Waypoint) -> Unit,
+    onFocusShape: (ShapeEntry) -> Unit,
+    onDeleteShape: (ShapeEntry) -> Unit,
+    onExportProject: () -> Unit,
+    onImportProject: () -> Unit
 ) {
     var custom by remember { mutableStateOf("") }
     var crsInput by remember { mutableStateOf(customCrs ?: "") }
+    var savedQuery by remember { mutableStateOf("") }
     val toolScope = rememberCoroutineScope()
     val context = LocalContext.current
     var sensor by remember { mutableStateOf(SensorPreset.ASTER) }
@@ -1528,6 +1887,152 @@ private fun ToolsSheet(
         subtitle = if (rasterLoaded) "Running on the open raster · preview on map + full-res GeoTIFF export"
         else "Open a raster (GeoTIFF / COG) to run these tools"
     ) {
+        Text(
+            "PROJECT · AUTOSAVE & PORTABLE BUNDLE",
+            color = SandDim,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.padding(top = 4.dp, bottom = 6.dp)
+        )
+        Surface(color = Ink3, shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(horizontal = 12.dp, vertical = 9.dp)) {
+                Text(
+                    "Autosave on" + (lastSaved?.let { " · last saved $it" } ?: " · saving…"),
+                    color = Sand,
+                    fontSize = 12.sp
+                )
+                Text(
+                    "geolab_project.json v1 in app files · raster previews in projects/autosave/attachments · camera, layers, waypoints, shapes, track & measure",
+                    color = SandDim,
+                    fontSize = 11.sp,
+                    lineHeight = 15.sp
+                )
+            }
+        }
+        Spacer(Modifier.height(6.dp))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FieldButton("Export project", "SAF · geolab_project.json", Amber, onExportProject, Modifier.weight(1f))
+            FieldButton("Open project", "import JSON bundle", Amber, onImportProject, Modifier.weight(1f))
+        }
+        Spacer(Modifier.height(12.dp))
+
+        Text(
+            "SAVED ITEMS · OFFLINE SEARCH",
+            color = SandDim,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.padding(top = 4.dp, bottom = 6.dp)
+        )
+        OutlinedTextField(
+            value = savedQuery,
+            onValueChange = { savedQuery = it },
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(14.dp),
+            singleLine = true,
+            placeholder = { Text("Search waypoints, notes, shapes, track…", color = SandDim, fontSize = 12.sp) },
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedBorderColor = Amber,
+                unfocusedBorderColor = Line,
+                focusedTextColor = Sand,
+                unfocusedTextColor = Sand,
+                cursorColor = Amber
+            )
+        )
+        Spacer(Modifier.height(6.dp))
+        val q = savedQuery.trim().lowercase(Locale.US)
+        val wpHits = savedWaypoints.filter { w ->
+            q.isEmpty() || w.name.lowercase(Locale.US).contains(q) || w.notes.lowercase(Locale.US).contains(q) ||
+                String.format(Locale.US, "%.4f %.4f", w.lat, w.lon).contains(q)
+        }
+        val shapeHits = savedShapes.filter { sh ->
+            q.isEmpty() || sh.name.lowercase(Locale.US).contains(q) || sh.kind.lowercase(Locale.US).contains(q)
+        }
+        val trackHit = q.isEmpty() || "gps track route".contains(q)
+        if (savedWaypoints.isEmpty() && savedShapes.isEmpty() && trackCount == 0) {
+            Text(
+                "Nothing saved yet — capture a waypoint, record a track or save a measured shape.",
+                color = SandDim,
+                fontSize = 12.sp,
+                lineHeight = 17.sp
+            )
+        } else if (wpHits.isEmpty() && shapeHits.isEmpty() && !(trackHit && trackCount > 0)) {
+            Text("No saved item matches \"$savedQuery\".", color = SandDim, fontSize = 12.sp)
+        }
+        wpHits.forEach { w ->
+            Surface(
+                onClick = { onFocusWaypoint(w) },
+                color = Ink3,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp)
+            ) {
+                Row(Modifier.padding(horizontal = 10.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.size(12.dp).clip(CircleShape).background(parseHex(w.color)))
+                    Spacer(Modifier.width(10.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(w.name, color = Sand, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                        Text(
+                            String.format(Locale.US, "%.5f°, %.5f°", w.lat, w.lon) + (if (w.notes.isNotBlank()) " · ${w.notes}" else ""),
+                            color = SandDim,
+                            fontSize = 11.sp,
+                            maxLines = 2
+                        )
+                    }
+                    Surface(onClick = { onEditWaypoint(w) }, color = Ink2, shape = RoundedCornerShape(50)) {
+                        Text(
+                            "Edit",
+                            color = Amber,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
+                        )
+                    }
+                }
+            }
+        }
+        shapeHits.forEach { sh ->
+            val dist = measureDistance(sh.pts)
+            val area = measureArea(sh.pts)
+            val metric = if (sh.kind == "Polygon")
+                String.format(Locale.US, "%.3f km² · %.2f km perimeter", area / 1e6, dist / 1000.0)
+            else
+                String.format(Locale.US, "%.2f km route", dist / 1000.0)
+            Surface(
+                onClick = { onFocusShape(sh) },
+                color = Ink3,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp)
+            ) {
+                Row(Modifier.padding(horizontal = 10.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.size(12.dp).clip(CircleShape).background(parseHex(sh.color)))
+                    Spacer(Modifier.width(10.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text("${sh.name} · ${sh.kind}", color = Sand, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                        Text("${sh.pts.size} pts · $metric · ${sh.time}", color = SandDim, fontSize = 11.sp, maxLines = 2)
+                    }
+                    Surface(onClick = { onDeleteShape(sh) }, color = Ink2, shape = RoundedCornerShape(50)) {
+                        Text("✕", color = SandDim, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp))
+                    }
+                }
+            }
+        }
+        if (trackHit && trackPts.isNotEmpty()) {
+            Surface(color = Ink3, shape = RoundedCornerShape(12.dp), modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp)) {
+                Row(Modifier.padding(horizontal = 10.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.size(12.dp).clip(CircleShape).background(parseHex("#3FB8AF")))
+                    Spacer(Modifier.width(10.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text("GPS track", color = Sand, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            "${trackPts.size} points · " + String.format(Locale.US, "%.2f km", measureDistance(trackPts) / 1000.0),
+                            color = SandDim,
+                            fontSize = 11.sp
+                        )
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+
         Text(
             "COORDINATES & GRID · ANY LOCATION / CRS",
             color = SandDim,
@@ -1625,6 +2130,7 @@ private fun ToolsSheet(
             }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 FieldButton(if (measuring) "Measure: ON" else "Measure", "points: $measureCount", if (measuring) Clay else Amber, onMeasureToggle, Modifier.weight(1f))
+                FieldButton("Save shape", if (measureCount >= 2) "polygon/route" else "measure first", if (measureCount >= 2) Amber else SandDim, onSaveShape, Modifier.weight(1f))
                 FieldButton("Clear measure", "distance & area", SandDim, onMeasureClear, Modifier.weight(1f))
             }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -2091,6 +2597,64 @@ private fun writeCsvToDownloads(context: Context, fileName: String, content: Str
     }
 }
 
+private fun parseHex(hex: String): Color = try {
+    Color(AndroidColor.parseColor(hex))
+} catch (_: Throwable) {
+    Sand
+}
+
+private fun Waypoint.toProject() = ProjectWaypoint(id, name, lat, lon, time, notes, color)
+private fun ProjectWaypoint.toWaypoint() = Waypoint(id, name, lat, lon, time, notes, color)
+private fun ShapeEntry.toProject() = ProjectShape(id, name, kind, pts, color, time)
+private fun ProjectShape.toShape() = ShapeEntry(id, name, kind, pts, color, time)
+private fun RasterPreview.toProject() = ProjectRaster(pngPath, corners, bounds, sourcePath, name, width, height, bands)
+private fun ProjectRaster.toPreview() = RasterPreview(pngPath, corners, bounds, sourcePath, name, width, height, bands)
+private fun LayerEntry.toProject() = ProjectLayer(
+    id = id,
+    name = name,
+    kind = kind,
+    sub = sub,
+    colorArgb = color.toArgb(),
+    layerIds = layerIds,
+    visible = visible,
+    geojson = geojson,
+    raster = raster?.toProject()
+)
+
+private fun ProjectLayer.toLayerEntry() = LayerEntry(
+    id = id,
+    name = name,
+    kind = kind,
+    sub = sub,
+    color = Color(colorArgb),
+    layerIds = layerIds,
+    visible = visible,
+    geojson = geojson,
+    raster = raster?.toPreview()
+)
+
+private fun restoreLayersOnMap(map: MapLibreMap, list: List<ProjectLayer>, fit: Boolean) {
+    // list is newest-first; add oldest first so the stacking order matches the Layers list
+    list.reversed().forEach { pl ->
+        try {
+            if (pl.geojson != null) {
+                addVectorOverlay(map, pl.id, pl.geojson, fit)
+            } else {
+                pl.raster?.let { r ->
+                    val preview = r.toPreview()
+                    if (File(preview.pngPath).exists()) addRasterOverlay(map, pl.id, preview, fit)
+                }
+            }
+            if (!pl.visible) {
+                map.style?.let { st ->
+                    pl.layerIds.forEach { lid -> st.getLayer(lid)?.setProperties(visibility("none")) }
+                }
+            }
+        } catch (_: Exception) {
+        }
+    }
+}
+
 private fun addWorldBase(map: MapLibreMap, landJson: String, coastJson: String) {
     val style = map.style ?: return
     try {
@@ -2114,10 +2678,21 @@ private fun ensureFieldLayers(map: MapLibreMap) {
             style.addSource(GeoJsonSource("field_wp", "{\"type\":\"FeatureCollection\",\"features\":[]}"))
             style.addLayer(
                 CircleLayer("field_wp_layer", "field_wp").withProperties(
-                    circleRadius(6f),
-                    circleColor("#F2E9DA"),
-                    circleStrokeColor("#E8A33D"),
-                    circleStrokeWidth(2f)
+                    circleRadius(6.5f),
+                    circleColor(
+                        Expression.match(
+                            Expression.get("c"),
+                            0, Expression.color(0xFFF2E9DA.toInt()),
+                            1, Expression.color(0xFFE8A33D.toInt()),
+                            2, Expression.color(0xFF3FB8AF.toInt()),
+                            3, Expression.color(0xFFD9694F.toInt()),
+                            4, Expression.color(0xFF5B9BD5.toInt()),
+                            5, Expression.color(0xFF7FA65A.toInt()),
+                            Expression.color(0xFFF2E9DA.toInt())
+                        )
+                    ),
+                    circleStrokeColor("#12171D"),
+                    circleStrokeWidth(1.8f)
                 )
             )
         }
@@ -2148,6 +2723,21 @@ private fun ensureFieldLayers(map: MapLibreMap) {
                 )
             )
         }
+        if (style.getSource("field_shapes") == null) {
+            style.addSource(GeoJsonSource("field_shapes", "{\"type\":\"FeatureCollection\",\"features\":[]}"))
+            style.addLayer(
+                FillLayer("field_shapes_fill", "field_shapes").withProperties(
+                    fillColor("#3FB8AF"),
+                    fillOpacity(0.18f)
+                )
+            )
+            style.addLayer(
+                LineLayer("field_shapes_line", "field_shapes").withProperties(
+                    lineColor("#3FB8AF"),
+                    lineWidth(2.5f)
+                )
+            )
+        }
     } catch (_: Exception) {
     }
 }
@@ -2156,44 +2746,65 @@ private fun pushFieldOverlays(
     map: MapLibreMap,
     waypoints: List<Waypoint>,
     track: List<Pair<Double, Double>>,
-    measurePts: List<Pair<Double, Double>>
+    measurePts: List<Pair<Double, Double>>,
+    shapes: List<ShapeEntry> = emptyList()
 ) {
     val style = map.style ?: return
     try {
-        val wpFeatures = org.json.JSONArray()
+        val wpFeatures = JSONArray()
         waypoints.forEach { w ->
             val f = JSONObject()
             f.put("type", "Feature")
-            f.put("properties", JSONObject().put("name", w.name))
-            f.put("geometry", JSONObject().put("type", "Point").put("coordinates", org.json.JSONArray().put(w.lon).put(w.lat)))
+            val ci = WP_COLORS.indexOfFirst { it.equals(w.color, ignoreCase = true) }.coerceAtLeast(0)
+            f.put("properties", JSONObject().put("name", w.name).put("notes", w.notes).put("c", ci).put("color", w.color))
+            f.put("geometry", JSONObject().put("type", "Point").put("coordinates", JSONArray().put(w.lon).put(w.lat)))
             wpFeatures.put(f)
         }
         style.getSourceAs<GeoJsonSource>("field_wp")?.setGeoJson(JSONObject().put("type", "FeatureCollection").put("features", wpFeatures).toString())
 
-        val trackFeatures = org.json.JSONArray()
+        val trackFeatures = JSONArray()
         if (track.size >= 2) {
-            val coords = org.json.JSONArray()
-            track.forEach { coords.put(org.json.JSONArray().put(it.second).put(it.first)) }
+            val coords = JSONArray()
+            track.forEach { coords.put(JSONArray().put(it.second).put(it.first)) }
             val f = JSONObject().put("type", "Feature").put("properties", JSONObject())
                 .put("geometry", JSONObject().put("type", "LineString").put("coordinates", coords))
             trackFeatures.put(f)
         }
         style.getSourceAs<GeoJsonSource>("field_track")?.setGeoJson(JSONObject().put("type", "FeatureCollection").put("features", trackFeatures).toString())
 
-        val mFeatures = org.json.JSONArray()
-        val mPts = org.json.JSONArray()
+        val mFeatures = JSONArray()
+        val mPts = JSONArray()
         if (measurePts.size >= 2) {
-            val coords = org.json.JSONArray()
-            measurePts.forEach { coords.put(org.json.JSONArray().put(it.second).put(it.first)) }
+            val coords = JSONArray()
+            measurePts.forEach { coords.put(JSONArray().put(it.second).put(it.first)) }
             mFeatures.put(JSONObject().put("type", "Feature").put("properties", JSONObject())
                 .put("geometry", JSONObject().put("type", "LineString").put("coordinates", coords)))
         }
         measurePts.forEach { p ->
             mPts.put(JSONObject().put("type", "Feature").put("properties", JSONObject())
-                .put("geometry", JSONObject().put("type", "Point").put("coordinates", org.json.JSONArray().put(p.second).put(p.first))))
+                .put("geometry", JSONObject().put("type", "Point").put("coordinates", JSONArray().put(p.second).put(p.first))))
         }
         style.getSourceAs<GeoJsonSource>("field_measure")?.setGeoJson(JSONObject().put("type", "FeatureCollection").put("features", mFeatures).toString())
         style.getSourceAs<GeoJsonSource>("field_measure_pts")?.setGeoJson(JSONObject().put("type", "FeatureCollection").put("features", mPts).toString())
+
+        val sFeatures = JSONArray()
+        shapes.forEach { sh ->
+            if (sh.pts.size >= 2) {
+                val coords = JSONArray()
+                sh.pts.forEach { coords.put(JSONArray().put(it.second).put(it.first)) }
+                val geom = if (sh.kind == "Polygon" && sh.pts.size >= 3) {
+                    JSONObject().put("type", "Polygon").put("coordinates", JSONArray().put(coords))
+                } else {
+                    JSONObject().put("type", "LineString").put("coordinates", coords)
+                }
+                sFeatures.put(
+                    JSONObject().put("type", "Feature")
+                        .put("properties", JSONObject().put("name", sh.name).put("kind", sh.kind).put("color", sh.color))
+                        .put("geometry", geom)
+                )
+            }
+        }
+        style.getSourceAs<GeoJsonSource>("field_shapes")?.setGeoJson(JSONObject().put("type", "FeatureCollection").put("features", sFeatures).toString())
     } catch (_: Exception) {
     }
 }
