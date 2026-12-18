@@ -2676,25 +2676,18 @@ private fun ensureFieldLayers(map: MapLibreMap) {
     try {
         if (style.getSource("field_wp") == null) {
             style.addSource(GeoJsonSource("field_wp", "{\"type\":\"FeatureCollection\",\"features\":[]}"))
-            style.addLayer(
-                CircleLayer("field_wp_layer", "field_wp").withProperties(
-                    circleRadius(6.5f),
-                    circleColor(
-                        Expression.match(
-                            Expression.get("c"),
-                            0, Expression.color(0xFFF2E9DA.toInt()),
-                            1, Expression.color(0xFFE8A33D.toInt()),
-                            2, Expression.color(0xFF3FB8AF.toInt()),
-                            3, Expression.color(0xFFD9694F.toInt()),
-                            4, Expression.color(0xFF5B9BD5.toInt()),
-                            5, Expression.color(0xFF7FA65A.toInt()),
-                            Expression.color(0xFFF2E9DA.toInt())
+            WP_COLORS.forEachIndexed { idx, hex ->
+                style.addLayer(
+                    CircleLayer("field_wp_layer_$idx", "field_wp")
+                        .withFilter(Expression.eq(Expression.get("c"), Expression.literal(idx.toLong())))
+                        .withProperties(
+                            circleRadius(6.5f),
+                            circleColor(hex),
+                            circleStrokeColor("#12171D"),
+                            circleStrokeWidth(1.8f)
                         )
-                    ),
-                    circleStrokeColor("#12171D"),
-                    circleStrokeWidth(1.8f)
                 )
-            )
+            }
         }
         if (style.getSource("field_track") == null) {
             style.addSource(GeoJsonSource("field_track", "{\"type\":\"FeatureCollection\",\"features\":[]}"))
